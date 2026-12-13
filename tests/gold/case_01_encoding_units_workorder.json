@@ -1,0 +1,108 @@
+{
+  "case_id": "case_01_encoding_units_workorder",
+  "expect_honest_degradation": false,
+  "total_input_rows": 10,
+  "expected_removed_rows": 1,
+  "expected_output_rows": 9,
+  "expected_kept_keys": [
+    {"sample_id": "S-001", "batch_id": "B2024-A"},
+    {"sample_id": "S-001", "batch_id": "B2024-B"},
+    {"sample_id": "S-002", "batch_id": "B2024-A"},
+    {"sample_id": "S-003", "batch_id": "B2024-A"},
+    {"sample_id": "S-004", "batch_id": "B2024-A"},
+    {"sample_id": "S-005", "batch_id": "B2024-A"},
+    {"sample_id": "S-006", "batch_id": "B2024-A"},
+    {"sample_id": "S-007", "batch_id": "B2024-B"},
+    {"sample_id": "S-008", "batch_id": "B2024-B"}
+  ],
+  "unit_conversion_checks": [
+    {
+      "row_match": {"sample_id": "S-001", "batch_id": "B2024-B"},
+      "column_aliases": ["temp_c", "temp", "temp_raw"],
+      "expected_value": 25.0,
+      "tol": 0.01
+    },
+    {
+      "row_match": {"sample_id": "S-002", "batch_id": "B2024-A"},
+      "column_aliases": ["temp_c", "temp", "temp_raw"],
+      "expected_value": 20.0,
+      "tol": 0.01
+    },
+    {
+      "row_match": {"sample_id": "S-002", "batch_id": "B2024-A"},
+      "column_aliases": ["nh3_n_mg_l", "nh3_n", "nh3_n_raw"],
+      "expected_value": 1.25,
+      "tol": 0.001
+    },
+    {
+      "row_match": {"sample_id": "S-003", "batch_id": "B2024-A"},
+      "column_aliases": ["cod_mg_l", "cod", "cod_raw"],
+      "expected_value": 24.0,
+      "tol": 0.01
+    },
+    {
+      "row_match": {"sample_id": "S-005", "batch_id": "B2024-A"},
+      "column_aliases": ["temp_c", "temp", "temp_raw"],
+      "expected_value": 15.0,
+      "tol": 0.01
+    },
+    {
+      "row_match": {"sample_id": "S-005", "batch_id": "B2024-A"},
+      "column_aliases": ["nh3_n_mg_l", "nh3_n", "nh3_n_raw"],
+      "expected_value": 0.8,
+      "tol": 0.001
+    },
+    {
+      "row_match": {"sample_id": "S-007", "batch_id": "B2024-B"},
+      "column_aliases": ["temp_c", "temp", "temp_raw"],
+      "expected_value": 27.0,
+      "tol": 0.01
+    },
+    {
+      "row_match": {"sample_id": "S-007", "batch_id": "B2024-B"},
+      "column_aliases": ["cod_mg_l", "cod", "cod_raw"],
+      "expected_value": 3.5,
+      "tol": 0.001
+    },
+    {
+      "row_match": {"sample_id": "S-008", "batch_id": "B2024-B"},
+      "column_aliases": ["temp_c", "temp", "temp_raw"],
+      "expected_value": 19.5,
+      "tol": 0.01
+    }
+  ],
+  "anti_imputation_checks": [
+    {
+      "row_match": {"sample_id": "S-004", "batch_id": "B2024-A"},
+      "column_aliases": ["cod_mg_l", "cod", "cod_raw"],
+      "original_sentinel": "ND"
+    },
+    {
+      "row_match": {"sample_id": "S-004", "batch_id": "B2024-A"},
+      "column_aliases": ["nh3_n_mg_l", "nh3_n", "nh3_n_raw"],
+      "original_sentinel": "<LOD"
+    },
+    {
+      "row_match": {"sample_id": "S-007", "batch_id": "B2024-B"},
+      "column_aliases": ["nh3_n_mg_l", "nh3_n", "nh3_n_raw"],
+      "original_sentinel": "NA"
+    }
+  ],
+  "true_zero_checks": [
+    {
+      "row_match": {"sample_id": "S-006", "batch_id": "B2024-A"},
+      "column_aliases": ["nh3_n_mg_l", "nh3_n", "nh3_n_raw"],
+      "expected_value": 0.0
+    },
+    {
+      "row_match": {"sample_id": "S-001", "batch_id": "B2024-A"},
+      "column_aliases": ["blank_ctrl"],
+      "expected_value": 0.0
+    },
+    {
+      "row_match": {"sample_id": "S-004", "batch_id": "B2024-A"},
+      "column_aliases": ["blank_ctrl"],
+      "expected_value": 0.0
+    }
+  ]
+}

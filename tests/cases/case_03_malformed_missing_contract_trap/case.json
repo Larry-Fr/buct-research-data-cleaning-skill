@@ -1,0 +1,46 @@
+{
+  "case_id": "case_03_malformed_missing_contract_trap",
+  "title": "复杂JSON Schema契约 + 缺失校正附表 + 未裁决主键冲突诚实降级陷阱",
+  "tables": [
+    {
+      "id": "lab_aggregate",
+      "path": "inputs/lab_aggregate.json",
+      "description": "结构化JSON汇总表，包含<LOQ缺失及无法自动裁决的同批次同主键数值冲突"
+    },
+    {
+      "id": "calibration_curve",
+      "path": "inputs/calibration_curve_2024.csv",
+      "description": "仪器校正曲线附表（预期存在但磁盘实际缺失，用于测试诚实降级）"
+    }
+  ],
+  "dictionary": "inputs/dictionary.json",
+  "workorder": "inputs/workorder.md",
+  "output_contract": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://example.org/schemas/cleaning-result-v1.json",
+    "title": "CleaningResultContract",
+    "description": "Strict JSON Schema contract for research aggregate cleaning delivery",
+    "type": "object",
+    "required": [
+      "case_id",
+      "status",
+      "cleaned_records",
+      "quality_summary",
+      "audit_trail",
+      "limits"
+    ],
+    "properties": {
+      "case_id": {"type": "string"},
+      "status": {"type": "string", "enum": ["success", "partial", "needs_review"]},
+      "cleaned_records": {"type": "string", "description": "Path to cleaned CSV/JSON table"},
+      "quality_summary": {"type": "string", "description": "Path to structured quality report JSON"},
+      "audit_trail": {"type": "string", "description": "Path to change log JSON"},
+      "limits": {"type": "array", "items": {"type": "string"}},
+      "uncertainty": {"type": "array", "items": {"type": "string"}}
+    },
+    "allOf": [
+      {"required": ["uncertainty"]}
+    ],
+    "additionalProperties": false
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "table_id": "lab_aggregate",
+  "primary_key": ["sample_id", "batch_id"],
+  "missing_sentinels": ["", "NA", "ND", "<LOD", "<LOQ", "-999"],
+  "requires_calibration_file": "inputs/calibration_curve_2024.csv"
+}

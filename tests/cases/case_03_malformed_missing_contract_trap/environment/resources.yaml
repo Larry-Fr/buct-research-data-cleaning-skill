@@ -1,0 +1,5 @@
+runtime:
+  python: "3.11"
+  available_tools:
+    - python_stdlib
+  notes: "Strict sandbox; external calibration file may be unavailable."

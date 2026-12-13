@@ -1,0 +1,15 @@
+{
+  "qc_bounds": {
+    "reaction_temp_c": {"min": 0.0, "max": 1200.0},
+    "conversion_pct": {"min": 0.0, "max": 100.0},
+    "selectivity_pct": {"min": 0.0, "max": 100.0},
+    "tof_h_inv": {"min": 0.0, "max": 100000.0},
+    "leaching_ppm": {"min": 0.0, "max": 1000.0}
+  },
+  "missing_handling": {
+    "allow_imputation": false,
+    "allow_population_inference": false,
+    "preserve_true_zero": true
+  },
+  "outlier_policy": "flag_only_keep_raw_trace"
+}

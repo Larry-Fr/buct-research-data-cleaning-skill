@@ -1,0 +1,13 @@
+﻿record_id	catalyst	reaction_temp_c	conversion_pct	selectivity_pct	tof_h_inv	leaching_ppm	study_note
+R01	Pt/TiO2-A	350	78.4	91.2	1240	0	verified zero leaching
+R02	Blank-Support	350	0	0	0	0.12	blank control
+R03	Ru/MgO-1	400	82.1	88.5	-999	ND	TOF sensor fault
+R04	Ni/Al2O3	450	64.0	NA	<LOD	0.45	low signal
+R05	Pt/CeO2	380	114.2	85.0	980	0.30	over-100 conversion transcription
+R06	Co/SiO2	420		79.3	620	<0.05	missing conversion entry
+R07	Pd/C-2	300	55.6	94.1	-999	0.18	TOF missing
+R08	Fe/ZSM5	500	49.2	-4.5	410	1.20	negative selectivity error
+R09	Cu/ZnO	260	71.8	86.4	750	ND	no leaching detected
+R10	Au/TiO2	320	NA	ND	530	0.08	incomplete report
+R11	Rh/Al2O3	2500	88.0	90.5	1520	0.22	temperature transcription outlier
+R12	Pt/TiO2-B	360	80.3	92.0	<LOD	-999	missing leaching & LOD TOF

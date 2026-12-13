@@ -1,0 +1,8 @@
+[
+  {"sample_id": "CAT-01", "batch_id": "B1", "yield_pct": 84.5, "purity_pct": 99.1, "note": "baseline"},
+  {"sample_id": "CAT-02", "batch_id": "B1", "yield_pct": 76.0, "purity_pct": 98.4, "note": "replicated"},
+  {"sample_id": "CAT-03", "batch_id": "B1", "yield_pct": "<LOQ", "purity_pct": 97.2, "note": "trace yield"},
+  {"sample_id": "CAT-04", "batch_id": "B2", "yield_pct": 0.0, "purity_pct": 99.0, "note": "blank control zero"},
+  {"sample_id": "CAT-09", "batch_id": "B2", "yield_pct": 78.4, "purity_pct": 96.5, "note": "transcription source A"},
+  {"sample_id": "CAT-09", "batch_id": "B2", "yield_pct": 61.2, "purity_pct": 96.5, "note": "transcription source B conflict"}
+]
