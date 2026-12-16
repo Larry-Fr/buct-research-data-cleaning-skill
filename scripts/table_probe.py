@@ -182,6 +182,8 @@ def _detect_preamble_and_delimiter(raw_lines: list[str], suffix: str) -> tuple[i
             continue
         mode_c, freq = Counter(multi).most_common(1)[0]
         score = (1 if freq >= 2 or len(sample_lines) == 1 else 0, freq / max(len(counts), 1) + (0.05 if delim == "\t" and suffix == ".tsv" else 0.0))
+        # Decimal commas can tie the actual separator when a data row is ragged.
+        score += (counts[0] == mode_c,)
         if score > best_score:
             best_score, best_delim, best_mode = score, delim, mode_c
 
@@ -275,23 +277,31 @@ def parse_json_table(text: str, is_jsonl: bool) -> dict[str, Any]:
         key_consistent = not (records and dict_recs)
         rows = [["" if v is None else str(v) for v in (r if isinstance(r, list) else [r])] for r in records]
         header = [f"col_{i+1}" for i in range(max((len(r) for r in rows), default=0))]
-    return {"dialect_probe": {"format": "jsonl" if is_jsonl else "json", "preamble_line_count": 0, "delimiter": "", "header": header, "header_col_count": len(header), "data_row_count": len(rows), "ragged_row_numbers": [], "quote_anomaly_rows": [], "json_key_consistency": key_consistent}, "rows": rows}
+    ragged = [i for i, row in enumerate(rows, 1) if len(row) != len(header)]
+    return {"dialect_probe": {"format": "jsonl" if is_jsonl else "json", "preamble_line_count": 0, "delimiter": "", "header": header, "header_col_count": len(header), "data_row_count": len(rows), "ragged_row_numbers": ragged, "quote_anomaly_rows": [], "json_key_consistency": key_consistent}, "rows": rows}
 
 
-def probe_sqlite_table(path: Path, include_all_rows: bool = False) -> dict[str, Any]:
-    conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
+def probe_sqlite_table(path: Path, include_all_rows: bool = False, selected: str | None = None) -> dict[str, Any]:
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         cur = conn.cursor()
-        tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+        tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'")]
+        if selected is not None and selected not in tables:
+            raise ValueError(f"Declared SQLite table {selected!r} missing in {path.name}")
         header, total_rows, rows = [], 0, []
+        counts = {}
         for t in tables:
-            cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{t}")').fetchall()]
+            name = t.replace('"', '""')
+            counts[t] = cur.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+            if selected is not None and t != selected:
+                continue
+            cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{name}")').fetchall()]
             header = header or cols
-            total_rows += int(cur.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0])
+            total_rows += counts[t]
             if include_all_rows or not rows:
-                q = f'SELECT * FROM "{t}"' if include_all_rows else f'SELECT * FROM "{t}" LIMIT 3'
+                q = f'SELECT * FROM "{name}"' + ('' if include_all_rows else ' LIMIT 3')
                 rows.extend([["" if v is None else str(v) for v in sr] for sr in cur.execute(q).fetchall()])
-        return {"dialect_probe": {"format": "sqlite", "preamble_line_count": 0, "delimiter": "", "header": header, "header_col_count": len(header), "data_row_count": total_rows, "ragged_row_numbers": [], "quote_anomaly_rows": [], "json_key_consistency": True, "sqlite_tables": tables}, "rows": rows}
+        return {"dialect_probe": {"format": "sqlite", "preamble_line_count": 0, "delimiter": "", "header": header, "header_col_count": len(header), "data_row_count": total_rows, "ragged_row_numbers": [], "quote_anomaly_rows": [], "json_key_consistency": True, "sqlite_tables": tables, "sqlite_counts": counts, "selected_table": selected}, "rows": rows}
     finally:
         conn.close()
 
@@ -310,10 +320,10 @@ def scan_dirty_signals(rows: list[list[str]]) -> dict[str, Any]:
     return {"missing_sentinels_seen": dict(sentinels), "comma_thousands_or_unit_inline_hits": inline_hits, "duplicate_first_col_groups": dup_groups, "sample_rows": [list(r) for r in rows[:3]]}
 
 
-def probe_any_table(path: Path, include_all_rows: bool = False) -> tuple[dict[str, Any], list[list[str]]]:
+def probe_any_table(path: Path, include_all_rows: bool = False, selected: str | None = None) -> tuple[dict[str, Any], list[list[str]]]:
     size_bytes, suffix = path.stat().st_size, path.suffix.lower()
     if suffix in (".sqlite", ".db"):
-        parsed = probe_sqlite_table(path, include_all_rows=include_all_rows)
+        parsed = probe_sqlite_table(path, include_all_rows=include_all_rows, selected=selected)
         enc = {"detected_encoding": "binary-sqlite", "has_bom": False, "line_endings": [], "mojibake_suspected": False, "replacement_char_count": 0}
         return {"size_bytes": size_bytes, "encoding_probe": enc, "dialect_probe": parsed["dialect_probe"], "dirty_signals": scan_dirty_signals(parsed["rows"])}, parsed["rows"]
     text, enc = probe_encoding(path.read_bytes())
@@ -365,6 +375,13 @@ def classify_role(hint: str, path: Path) -> str | None:
     ln, lh = path.name.lower(), hint.lower()
     if ln == "quality-gold.md":
         return None
+    if path.suffix.lower() in (".sqlite", ".db"):
+        return "tables"
+    note = any(word in path.stem.lower() or word in lh for word in ("note", "readme", "说明", "备注"))
+    if note and path.suffix.lower() == ".txt" and lh not in ("table", "tables", "data") and path.is_file() and path.stat().st_size < 65536:
+        text = probe_encoding(path.read_bytes())[0].strip()
+        if len(text.splitlines()) == 1 and not any(c in text for c in (",", ";", "|", "\t")):
+            return "workorders"
     if any(w in lh or w in ln for w in ("dict", "schema", "glossary", "字典")):
         return "dictionaries"
     if any(w in lh or w in ln for w in ("qc", "rule", "unit", "metric", "threshold", "规则", "标准")):
@@ -376,16 +393,44 @@ def classify_role(hint: str, path: Path) -> str | None:
     return None
 
 
-def build_raw_pool(case_data: dict[str, Any], case_dir: Path) -> tuple[set[str], list[int], bool]:
+def sqlite_selection(files, case_data, warnings):
+    """Use an explicit, unambiguous selector only for a single database."""
+    if sum(p.suffix.lower() in (".db", ".sqlite") for _, p in files) != 1:
+        return None
+    names = [case_data.get("sqlite_table")]
+    for hint, path in files:
+        if not hint or path.suffix.lower() != ".json" or classify_role(hint, path) != "qc_rules":
+            continue
+        try:
+            rule = load_json_sig(path)
+        except (OSError, ValueError):
+            warnings.append(f"Cannot verify table selector in {path.name}")
+            return None
+        if isinstance(rule, dict):
+            names.extend(rule.get(key) for key in ("table", "sqlite_table"))
+    choices = {s for s in names if isinstance(s, str) and s.strip()}
+    if len(choices) > 1:
+        warnings.append("Conflicting SQLite table selectors. Review the input rules.")
+    return next(iter(choices)) if len(choices) == 1 else None
+
+
+def build_raw_pool(case_data: dict[str, Any], case_dir: Path, warnings=None, errors=None) -> tuple[set[str], list[int], bool]:
     pool, row_counts, all_ok = set(), [], True
-    for hint, fpath in collect_case_files(case_data, case_dir, case_dir):
+    warnings = [] if warnings is None else warnings
+    files = collect_case_files(case_data, case_dir, case_dir)
+    selected = sqlite_selection(files, case_data, warnings)
+    for hint, fpath in files:
         if classify_role(hint, fpath) == "tables":
             if not fpath.is_file():
                 all_ok = False
                 continue
             try:
-                info, rows = probe_any_table(fpath, include_all_rows=True)
-                row_counts.append(info["dialect_probe"]["data_row_count"])
+                info, rows = probe_any_table(fpath, include_all_rows=True, selected=selected)
+                dp = info["dialect_probe"]
+                if len(dp.get("sqlite_tables", [])) > 1 and not selected:
+                    warnings.append(f"{fpath.name}: ambiguous SQLite scope. Skipped external row total; raw pool covers all tables.")
+                    all_ok = False
+                row_counts.append(dp["data_row_count"])
                 for r in rows:
                     for c in r:
                         s = str(c).strip()
@@ -393,6 +438,9 @@ def build_raw_pool(case_data: dict[str, Any], case_dir: Path) -> tuple[set[str],
                         ok, num = is_finite_number(s)
                         if ok and num is not None:
                             pool.add(f"__num__:{num}")
-            except Exception:
+            except Exception as exc:
+                must_read = selected and fpath.suffix.lower() in (".db", ".sqlite")
+                target = errors if must_read and errors is not None else warnings
+                target.append(f"Could not verify source {fpath.name}: {exc}")
                 all_ok = False
     return pool, row_counts, all_ok

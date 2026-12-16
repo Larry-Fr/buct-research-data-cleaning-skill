@@ -29,7 +29,7 @@ description: 科研数据清洗与处理 Skill（Research Data Cleaning & Standa
   python3 -B /skills/weekly-skill/scripts/clean_kit.py inspect --input /input/case.json --workdir /app/work
   ```
   按需追加 `--task <task.md>`，解析 `case_id`、`output_contract`（JSON Schema / list / dict / none）、编码（BOM/UTF-16/GB18030/乱码）、前置 `#` 说明行（`preamble_line_count`）、分隔符、错列行（`ragged_row_numbers`）、缺失哨兵、字典、QC 规则、工单与可用工具。
-- **02 事实边界**：严禁未探底直接假设 UTF-8 或逗号分隔；严禁查找 `quality-gold.md` 或修改任何输入文件。
+- **02 事实边界**：从输入确认编码和分隔符。SQLite 按工单核对 `selected_table` 和各表行数，勿将归档表计入任务。禁止查找 `quality-gold.md` 或修改输入。
 - **03 异常处理**：若退出码为 `1`（`case.json` 缺失或损坏），立即停止清洗并按 `FORMAT.md` 第七节诚实置 `"needs_review"` 落盘报告。
 
 ### Step 2：规则锁定与清洗方案对齐
@@ -42,7 +42,7 @@ description: 科研数据清洗与处理 Skill（Research Data Cleaning & Standa
   1. 清洗主表（UTF-8 无 BOM 标准分隔表或 JSON/JSONL，列齐无错行，保留 `raw_value` 或溯源映射与质量标记列）；
   2. 逐条变更台账（`change_log`：含 `row_ref`/`primary_key`、`column`、`raw_value`、`cleaned_value`、`action`、`rule_id`、`reason`）；
   3. 字段级质量报告（`quality_report`：严格由清洗表与台账直接计数汇总）；推荐附带 `rules_manifest.json`（含 `input_sha256`）并写全 `result.json`。
-- **02 事实边界**：所有清洗计数必须算术自洽，严禁数值插补缺失/`ND`/`<LOD`/`-999`；严禁推算总体统计量；标量 `0` 与 `False` 绝不判空。
+- **02 事实边界**：主表与台账从同一条变换记录生成。按源行号和字段核对原值、换算终值、标记与计数，去重后勿按输出行号回填。禁止插补和推算总体统计量，`0` 与 `False` 不判空。
 - **03 异常处理**：对损坏无法解析行、超限物理异常或未裁决重复主键，保留原始值并记录质量标记与 `change_log` 理由，不静默丢弃或填 `0`。
 
 ### Step 4：硬审计、语义复核与诚实落盘（`audit`）

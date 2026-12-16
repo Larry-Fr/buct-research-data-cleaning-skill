@@ -7,6 +7,8 @@ import argparse
 import csv
 import json
 import sys
+from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from table_probe import sqlite_selection
 from table_probe import (IMPUTE_ACTIONS, build_raw_pool, classify_role, collect_case_files, find_schema_pollution, is_finite_number, is_missing_sentinel, is_nd_or_lod, load_json_sig, parse_delimited_table, parse_json_table, parse_output_contract, probe_any_table, probe_encoding)  # noqa: E402
 
 EXCLUDED_KEYS = {"limits", "uncertainty", "warnings", "errors", "notes", "logs"}
@@ -72,13 +75,17 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     avail_tools = ["python_stdlib"] + ([t for t in ("pandas", "numpy", "duckdb", "scipy", "openpyxl", "sqlite3") if t in res_file.read_text(encoding="utf-8", errors="replace").lower()] if res_file else [])
     tables, dictionaries, qc_rules, workorders = [], [], [], []
     buckets = {"dictionaries": dictionaries, "qc_rules": qc_rules, "workorders": workorders}
-    for hint, fpath in collect_case_files(case_data, case_dir, workdir):
+    files = collect_case_files(case_data, case_dir, workdir)
+    selected = sqlite_selection(files, case_data, warnings)
+    for hint, fpath in files:
         role = classify_role(hint, fpath)
         if role == "tables":
             entry: dict[str, Any] = {"id": fpath.stem, "path": str(fpath), "exists": fpath.exists()}
             if fpath.is_file():
                 try:
-                    entry.update(probe_any_table(fpath)[0])
+                    entry.update(probe_any_table(fpath, selected=selected)[0])
+                    if len(entry["dialect_probe"].get("sqlite_tables", [])) > 1 and not selected:
+                        warnings.append(f"{fpath.name}: multiple SQLite tables. Confirm scope before using counts.")
                 except Exception as exc:
                     warnings.append(f"Failed probing table {fpath.name}: {exc}"); entry["size_bytes"] = fpath.stat().st_size
             else:
@@ -148,6 +155,15 @@ def _load_changelog(val: Any, result_dir: Path, cwd: Path, errors: list[str]) ->
     return [], False
 
 
+ND_FLAGS = {"nd", "nd_or_lod", "below_lod", "below_loq"}
+
+
+def _metric_pairs(header):
+    positions = {name: i for i, name in enumerate(header)}
+    return {i: positions[h[:-8]] for i, h in enumerate(header)
+            if h.endswith("_qc_flag") and h[:-8] in positions}
+
+
 def _parse_cleaned(path: Path, honest_degraded: bool, warnings: list[str]) -> tuple[list[str], list[list[str]], list[str]]:
     errs: list[str] = []
     try:
@@ -166,6 +182,8 @@ def _parse_cleaned(path: Path, honest_degraded: bool, warnings: list[str]) -> tu
         except Exception as exc:
             return [], [], errs + [f"[Check 4] Invalid JSON/JSONL in {path.name}: {exc}"]
         dp = parsed["dialect_probe"]
+        if dp["ragged_row_numbers"]:
+            errs.append(f"[Check 4] Ragged rows in {path.name}: records {dp['ragged_row_numbers'][:5]}")
         if dp["data_row_count"] == 0 or not dp["header"] or not dp["json_key_consistency"]:
             errs.append(f"[Check 4] Empty or structurally inconsistent JSON table: {path.name}")
         return dp["header"], parsed["rows"], errs
@@ -180,6 +198,46 @@ def _parse_cleaned(path: Path, honest_degraded: bool, warnings: list[str]) -> tu
     if dp["quote_anomaly_rows"]:
         errs.append(f"[Check 4] Quote anomalies in {path.name}: lines {dp['quote_anomaly_rows'][:5]}")
     return dp["header"], dp_res["rows"], errs
+
+
+def _cell(value):
+    text = str(value).strip()
+    try:
+        number = Decimal(text)
+        return number if number.is_finite() else text
+    except InvalidOperation:
+        return text
+
+
+def _check_pairs(header, rows, entries, errors):
+    """Match raw/final pairs with multiplicity, never by output position."""
+    positions = {name: i for i, name in enumerate(header)}
+    fields = {name for name in positions if name + "_raw" in positions}
+    if not fields or len(positions) != len(header):
+        return
+    by_field = defaultdict(lambda: defaultdict(set))
+    for e in entries:
+        name = e.get("column")
+        ref = str(e.get("row_ref", ""))
+        if not isinstance(name, str) or name not in fields or not ref.isdecimal():
+            continue
+        if "raw_value" in e and "cleaned_value" in e:
+            by_field[name][ref].add((_cell(e["raw_value"]), _cell(e["cleaned_value"])))
+    for name, groups in by_field.items():
+        col, raw = positions[name], positions[name + "_raw"]
+        actual = Counter((_cell(row[raw]), _cell(row[col])) for row in rows)
+        for ref, pairs in groups.items():
+            if len(pairs) != 1:  # Ambiguous intermediate conversions.
+                continue
+            pair = next(iter(pairs))
+            if not isinstance(pair[1], Decimal):
+                continue
+            if not isinstance(pair[0], Decimal) and not isinstance(_cell(pair[0].replace(",", ".")), Decimal):
+                continue
+            if actual[pair] <= 0:
+                errors.append(f"[Check 6] {name}: no matching raw/final pair for change_log row_ref={ref}")
+                break
+            actual[pair] -= 1
 
 
 def _check_report(qr: dict[str, Any], tables: list[tuple[Path, list[str], list[list[str]]]], cl: list[dict[str, Any]], in_counts: list[int], all_inputs_ok: bool, errors: list[str], warnings: list[str], passes: list[str]) -> None:
@@ -198,6 +256,8 @@ def _check_report(qr: dict[str, Any], tables: list[tuple[Path, list[str], list[l
 
     _, header, rows = tables[0]
     out_n = len(rows)
+    if eff_qr.get("removed_rows") == 0 and eff_qr.get("total_input_rows") == out_n and all_inputs_ok and in_counts == [out_n]:
+        _check_pairs(header, rows, cl, errors)
     if all(isinstance(eff_qr.get(k), int) for k in ("total_input_rows", "removed_rows", "output_rows")) and eff_qr["total_input_rows"] - eff_qr["removed_rows"] != eff_qr["output_rows"]:
         errors.append(f"[Check 6] Arithmetic mismatch: {eff_qr['total_input_rows']} - {eff_qr['removed_rows']} != {eff_qr['output_rows']}")
     if isinstance(eff_qr.get("output_rows"), int) and eff_qr["output_rows"] != out_n:
@@ -217,7 +277,7 @@ def _check_report(qr: dict[str, Any], tables: list[tuple[Path, list[str], list[l
         act = str(e.get("action") or e.get("operation") or e.get("change_type") or "").strip().lower()
         rv = e.get("raw_value") if "raw_value" in e else (e.get("original_value") or e.get("old_value") or "")
         cv = e.get("cleaned_value") if "cleaned_value" in e else (e.get("new_value") or e.get("after") or "")
-        if act in ("unit_convert", "unit_conversion"):
+        if act in ("unit_convert", "unit_converted", "unit_conversion"):
             cl_unit += 1
         elif act in ("outlier_flag", "outlier_flagged"):
             cl_out += 1
@@ -229,15 +289,21 @@ def _check_report(qr: dict[str, Any], tables: list[tuple[Path, list[str], list[l
     flag_cols = {i for i, h in enumerate(header) if any(w in h.lower() for w in ("flag", "status", "qc", "missing"))}
     raw_cols = {i for i, h in enumerate(header) if "raw" in h.lower() or "original" in h.lower()}
     t_nd_c = t_nd_f = t_m_c = t_m_f = t_out = 0
+    pairs = _metric_pairs(header)
+    paired_nd = 0
     for r in rows:
         for i, cell in enumerate(r):
             s = str(cell).strip(); low = s.lower()
+            if i in pairs and low in ND_FLAGS:
+                paired_nd += 1
             if i in flag_cols:
                 t_nd_f, t_m_f, t_out = t_nd_f + int("lod" in low or "loq" in low or low in ("nd", "nd_or_lod")), t_m_f + int("missing" in low), t_out + int("outlier" in low)
             elif i not in raw_cols:
                 t_nd_c += int(is_nd_or_lod(s))
                 t_m_c += int(s != "" and not is_nd_or_lod(s) and is_missing_sentinel(s))
 
+    if paired_nd == cl_nd > 0 and eff_qr.get("nd_or_lod_count") == 0:
+        errors.append(f"[Check 6] nd_or_lod_count=0 contradicts metric flags and change_log ({paired_nd})")
     if isinstance(eff_qr.get("unit_converted_count"), int) and cl and eff_qr["unit_converted_count"] != cl_unit:
         errors.append(f"[Check 6] unit_converted_count={eff_qr['unit_converted_count']} != change_log={cl_unit}")
     if isinstance(eff_qr.get("outlier_count"), int) and eff_qr["outlier_count"] not in (cl_out, t_out) and (cl_out or t_out or eff_qr["outlier_count"]):
@@ -298,7 +364,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
     honest_degraded, pollution = res_status in ("partial", "needs_review") and has_reason, find_schema_pollution(result_data)
     if pollution:
         errors.append(f"[Check 2] Schema meta-key pollution in result.json: {pollution[:5]}")
-    contract = parse_output_contract(case_data.get("output_contract"))
+    schema = case_data.get("output_contract")
+    contract = parse_output_contract(schema)
+    if contract["raw_format"] == "json_schema" and schema.get("additionalProperties") is False and not schema.get("patternProperties"):
+        allowed = set(schema.get("properties") or {})
+        if set(contract["required_fields"]) - allowed:
+            warnings.append("[Check 2] Closed schema requires undeclared fields; review contract conflict.")
+        elif extra := sorted(result_data.keys() - allowed):
+            errors.append(f"[Check 2] Unexpected fields in closed contract: {extra[:5]}")
     for req_k in contract["required_fields"]:
         val_ok = req_k in result_data and (result_data[req_k] is not None if req_k in ("limits", "uncertainty") else _non_empty(result_data.get(req_k)))
         if not val_ok:
@@ -321,10 +394,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
             hdr, trows, c4_errs = _parse_cleaned(cp, honest_degraded, warnings)
             errors.extend(c4_errs)
             if not c4_errs:
+                for flag, value in _metric_pairs(hdr).items():
+                    for number, row in enumerate(trows, 1):
+                        if max(flag, value) >= len(row):
+                            continue
+                        label = row[flag].strip().lower()
+                        if (label in ND_FLAGS or label == "missing_source") and is_finite_number(row[value], allow_unit_suffix=True)[0]:
+                            errors.append(f"[Check 4] {cp.name} data row {number}: {hdr[value]} must be empty for {label}")
+                            break
                 parsed_tables.append((cp, hdr, trows)); passes.append(f"[Check 4] Cleaned table valid UTF-8 & aligned: {cp.name} ({len(trows)} rows)")
     cl_val = args.changelog or next((result_data.get(k) for k in CHANGELOG_KEYS if result_data.get(k) is not None), None)
     cl_entries, cl_loaded = _load_changelog(cl_val, result_dir, cwd, errors)
-    raw_pool, in_counts, all_inputs_ok = build_raw_pool(case_data, case_path.parent)
+    raw_pool, in_counts, all_inputs_ok = build_raw_pool(case_data, case_path.parent, warnings, None if honest_degraded else errors)
     if cl_loaded:
         _audit_changelog(cl_entries, raw_pool, errors, warnings, passes)
     rep_val = args.report or next((result_data.get(k) for k in REPORT_KEYS if result_data.get(k) is not None), None)
