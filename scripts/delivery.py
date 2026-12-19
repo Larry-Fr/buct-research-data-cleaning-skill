@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from cleaning import check
-from workflow import execute, read_spec, _only, _names
+from workflow import execute, read_spec, cross_check, _only, _names
 
 DEFAULT_FILES = dict(cleaned_table='cleaned.csv', change_log='change-log.csv',
                      record_map='record-map.csv', quality_report='quality-report.json',
@@ -69,7 +69,7 @@ def _reproduction(spec):
 
 def _project(spec, products):
     contract = spec.get('output_contract', DEFAULT_FILES)
-    _only(contract, ' '.join(DEFAULT_FILES) + ' result', 'output_contract')
+    _only(contract, ' '.join(DEFAULT_FILES) + ' result inputs', 'output_contract')
     if not contract:
         raise ValueError('Empty output_contract')
     files, paths = {}, {}
@@ -85,6 +85,8 @@ def _project(spec, products):
             body = _tabular(products[role], entry.get('columns'), suffix)
         elif role == 'reproduce' and suffix == '.py':
             body = _reproduction(spec)
+        elif role == 'inputs' and suffix == '.json':
+            body = _json(products['quality_report']['inputs'])
         elif role == 'quality_report' and suffix == '.json':
             body = _json(products[role])
         else:
@@ -134,13 +136,13 @@ def deliver(spec, root, out):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(body, encoding='utf-8', newline='')
         # One basic check, performed before any requested artifacts become visible.
-        errors = check(products, required=DEFAULT_FILES.keys() - {'reproduce'},
+        errors = cross_check(products, len(spec['fields']), spec.get('layout', 'wide'))
+        errors.extend(check(products,
+                       required=[k for k in DEFAULT_FILES
+                                 if k != 'reproduce' and k in spec.get('output_contract', DEFAULT_FILES)],
                        files=[stage/p for p in files],
-                       counts=[(report['input_rows'], len(products['record_map'])),
-                               (report['output_rows'], len(products['cleaned_table'])),
-                               (report['retained_rows'] * len(spec['fields']), len(products['change_log']))],
                        events=({'ref':e['row_ref'], 'field':e['column'], 'valid':e['valid'],
-                                'value':e['cleaned_value']} for e in products['change_log']))
+                                'value':e['cleaned_value']} for e in products['change_log'])))
         if errors:
             raise ValueError(errors)
         for name in files:

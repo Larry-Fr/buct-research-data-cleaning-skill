@@ -1,6 +1,6 @@
 ---
 name: research-data-cleaning
-version: phase4-candidate
+version: phase5-candidate
 description: 清洗已发表科研汇总表和转录数据，保留原始证据，按明确规则生成可复跑交付物。
 ---
 
@@ -18,7 +18,7 @@ python -B scripts/clean_kit.py init --input /input --workdir /work
 python -B scripts/clean_kit.py build --spec /work/clean-spec.json --input /input --out /output
 ```
 
-`init` 生成 `material-index.json` 和可编辑的 `clean-spec.json` 草案。索引保留文件哈希、编码、分隔符、表名、逻辑行号、字段缺键、null、空串、原始 token 样例和非数值 token。只从明确的数据表选择来源，来源不明确时保持空白并让使用者补齐。再次运行不会覆盖已编辑的规则。
+`init` 生成 `material-index.json` 和可编辑的 `clean-spec.json` 草案。索引保留文件哈希、编码、分隔符、表名、逻辑行号、字段缺键、null、空串、原始 token 样例。检查草案中的来源是否为工单指定的数据表，排除字典和附件。再次运行不会覆盖已编辑的规则。
 
 ## 规则草案
 
@@ -26,17 +26,31 @@ python -B scripts/clean_kit.py build --spec /work/clean-spec.json --input /input
 
 - `sources` 指定数据文件和可选的 `table`、`encoding`、`sep`、`skip`。
 - `key` 与 `keep` 指定复合主键和原样保留字段。
-- `fields` 为每个目标指标指定 `source`、`rule`、单位、缺失标记、精度和 QC。
+- `fields` 为每个目标指标指定 `source`、`rule_id`、可选 `basis`、单位、缺失标记、精度和 QC。
 - `dedupe` 可指定主键之外的 `by` 字段和从高到低的 `priority`。缺键、并列或未定义优先级必须保留并标记 review。
 - `layout` 使用 `wide` 或 `long`。`output_contract` 只列题目允许的文件和字段。
 
 字段计算遵循固定顺序。先识别显式缺失标记，再按明确单位换算，再按指定 QC 阈值比较，最后按指定舍入。使用 `Decimal`，保留原始字符串和来源。未知单位、区间或规则冲突保留原值并标记 review，不猜测。
 
+### 直接套用的字段写法
+
+下面只展示一个字段。换成工单的实际指标和依据，禁止凭示例推断规则。旧键 rule 仍可用。
+
+```json
+{"mass":{"source":"reading","rule_id":"U7","basis":"字典表 2 第 7 行","unit_column":"u","units":{"kg":"1000","g":"1"},"target_unit":"g","marks":{"ND":"nd","":"blank"},"missing_flags":["nd","blank","absent","null"],"zero":"zero","digits":2,"rounding":"ROUND_HALF_UP","stage":"target","high":"80"}}
+```
+
+- 缺键、null、空文本默认分为 absent、null、blank。marks 按原文匹配，missing_flags 明确指定缺失分子。stage 取 raw、target 或 rounded。工单允许时才设 fullwidth 为 true，仅处理全角数字、点、逗号、符号和指数 E/e。decimal 仅指定一种小数点。
+- 已确认分隔符切开一个字段时，在该 sources 条目设 `"join_excess":{"4":"reading"}`。只在第 4 条数据恰好多一格时用原分隔符拼回，其他错列停止。不同来源有不同小数点时分源处理并保留拼回的原文。
+- `"dedupe":{"by":"revision","priority":["final","draft"],"rule":"D1"}` 只按列出的顺序。未决组不淘汰。证据文件在顶层 evidence 中列相对路径。
+
 ## 自动交付
 
-`build` 从同一批事件生成清洗主表、逐格变更台账、逐行 `record-map`、字段质量报告、输入哈希和复现脚本。生成前做一次基础检查，检查文件可读、明确必填项、行数关系和科研红线。封闭契约只输出允许的文件，不额外塞入诊断材料。
+`build` 从同一批事件生成清洗主表、逐格变更台账、逐行 `record-map`、字段质量报告、输入哈希和复现脚本。生成前做一次基础检查，检查文件可读、明确必填项、行数关系和科研红线。额外核对主表、台账、映射和报告之间的确定性计数关系。封闭契约只输出允许的文件，不额外塞入诊断材料。
 
 报告区分输入行、保留行、淘汰行、未决行、观察单元格、修改单元格、换算次数、缺失率、非数值率和 QC 异常数。变更台账保留 `raw_value`、清洗值、规则、来源文件、表名、逻辑行号、样本键、动作和原因。被淘汰行记录胜者与优先级依据。
+
+表格项用文件名或 {"path":"table.csv","columns":{"新列名":"内部列名"}}，原名可直接用列名数组。inputs 可单独输出哈希 JSON。自定义交付可用 `from workflow import execute`，传入规则字典和输入根目录，返回 cleaned_table、change_log、record_map、quality_report 四个对象。直接投影这些对象。复跑时使用相同规则和原料，脚本不得依赖原机绝对路径。
 
 ## 原有接口
 

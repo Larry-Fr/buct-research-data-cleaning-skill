@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from pathlib import Path
 
-from cleaning import ABSENT, cell, fingerprint, rows, select, _unique
+from cleaning import ABSENT, cell, fingerprint, rows, select, _unique, _WIDTH
 
 
 def read_spec(path):
@@ -39,7 +39,7 @@ def _local_file(root, name):
 def _load(spec, root):
     data, paths, seen = [], {}, set()
     for src in spec['sources']:
-        _only(src, 'path table sep skip encoding', 'source')
+        _only(src, 'path table sep skip encoding join_excess', 'source')
         p = _local_file(root, src['path'])
         name = p.relative_to(root).as_posix()
         ident = (name, src.get('table'))
@@ -123,16 +123,23 @@ def _decisions(data, spec, keys):
     return decisions, resolved, unresolved
 
 
-_METRIC = ('source rule unit unit_column units target_unit digits rounding low high stage '
-           'marks missing_flags zero decimal scale offset')
+_METRIC = ('source rule rule_id basis unit unit_column units target_unit digits rounding low high stage '
+           'marks missing_flags zero decimal scale offset fullwidth')
 _NUMERIC = re.compile(r'[+\-−]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+\-]?\d+)?')
 
 
 def _options(field, cfg, columns):
     _only(cfg, _METRIC, field)
     src = cfg.get('source', field)
-    if not cfg.get('rule') or src not in columns:
-        raise ValueError(f'{field}: specify rule and a known source column')
+    rule = cfg.get('rule_id', cfg.get('rule'))
+    if not isinstance(cfg.get('fullwidth', False), bool):
+        raise ValueError('fullwidth must be true or false')
+    if 'rule' in cfg and 'rule_id' in cfg and cfg['rule'] != cfg['rule_id']:
+        raise ValueError(f'{field}: rule and rule_id disagree')
+    if not isinstance(rule, str) or not rule.strip() or src not in columns:
+        raise ValueError(f'{field}: specify rule_id and a known source column')
+    if 'basis' in cfg and (not isinstance(cfg['basis'], str) or not cfg['basis'].strip()):
+        raise ValueError(f'{field}: basis must be non-empty when supplied')
     if 'unit_column' in cfg or 'units' in cfg:
         if (cfg.get('unit_column') not in columns or not isinstance(cfg.get('units'), dict)
                 or not cfg.get('target_unit') or {'unit','scale','offset'} & cfg.keys()):
@@ -151,7 +158,8 @@ def _options(field, cfg, columns):
     if 'low' in cfg and 'high' in cfg and Decimal(str(cfg['low'])) > Decimal(str(cfg['high'])):
         raise ValueError(f'{field}: reversed QC bounds')
     _names(cfg.get('missing_flags', []), 'missing_flags')
-    return {k: v for k, v in cfg.items() if k not in ('source','unit_column','units','missing_flags')}
+    return {k: v for k, v in cfg.items()
+            if k not in ('source','unit_column','units','missing_flags','rule','rule_id','basis')}
 
 
 def _observe(r, key, name, cfg, options):
@@ -166,10 +174,14 @@ def _observe(r, key, name, cfg, options):
         else:
             params['scale'] = factor
     raw = r.get(src, ABSENT)
-    event = cell(r, key, src, column=name, **params)
+    event = cell(r, key, src, column=name,
+                 rule=cfg.get('rule_id', cfg.get('rule')),
+                 **params)
     # Decimal accepts separators like 1_2. No implicit cleaning of damaged numbers.
     if event['valid']:
         text = str(raw).strip()
+        if cfg.get('fullwidth'):
+            text = text.translate(_WIDTH)
         if (not _NUMERIC.fullmatch(text)
                 or (cfg.get('decimal') == ',' and '.' in text)):
             event.update(valid=False, value='', flag='review', converted=False,
@@ -206,7 +218,9 @@ def execute(spec, root):
     clean, log, mapping, output_rows = [], [], [], {}
     summaries = {k: dict(total=0, non_numeric=0, converted=0, changed=0,
                          out_of_range=0, missing=0, flags=Counter(),
-                         target_unit=v.get('target_unit'), rule_id=v['rule'])
+                         target_unit=v.get('target_unit'),
+                         rule_id=v.get('rule_id', v.get('rule')),
+                         basis=v.get('basis'))
                  for k, v in fields.items()}
     for r in data:
         action, winner, rule, reason = decisions[r.ref]
@@ -234,14 +248,16 @@ def execute(spec, root):
                             kind=e['kind'], raw_value=e['raw'], cleaned_value=value,
                             source_unit=e['unit'], target_unit=e['target_unit'],
                             flag=flag, converted=e['converted'], changed=changed,
-                            valid=e['valid'], rule_id=e['rule'], reason=e['reason']))
+                            valid=e['valid'], rule_id=e['rule'], basis=cfg.get('basis'),
+                            missing=not e['valid'] and flag in cfg.get('missing_flags', []),
+                            reason=e['reason']))
             m = summaries[name]
             m['total'] += 1
             m['non_numeric'] += int(not e['valid'])
             m['converted'] += int(e['converted'])
             m['changed'] += int(changed)
             m['out_of_range'] += int(flag in ('low','high') and e['valid'])
-            m['missing'] += int(not e['valid'] and flag in cfg.get('missing_flags', []))
+            m['missing'] += int(log[-1]['missing'])
             m['flags'][flag] += 1
         if layout == 'wide':
             clean.append(base)
@@ -263,3 +279,62 @@ def execute(spec, root):
                   conversions=sum(e['converted'] for e in log),
                   fields=summaries, inputs=inputs)
     return dict(cleaned_table=clean, change_log=log, record_map=mapping, quality_report=report)
+
+
+def cross_check(products, field_count, layout):
+    """Match each event to one source and one output coordinate, without inferring intent."""
+    clean, log, mapping, report = (products[k] for k in
+        ('cleaned_table', 'change_log', 'record_map', 'quality_report'))
+    rows_by_ref = {r['row_ref']:r for r in mapping}
+    fields = report['fields']
+    retained = sum(r['action'] != 'deduplicate' for r in mapping)
+    stride = field_count if layout == 'long' else 1
+    if (len(rows_by_ref) != len(mapping) or len(fields) != field_count
+            or len(clean) != retained * stride or len(log) != retained * field_count):
+        return ['inconsistent source, row or field count']
+    cursor = 1
+    for r in mapping:
+        winner = rows_by_ref.get(r['winner_ref'])
+        if r['action'] == 'deduplicate':
+            if not winner or winner['action'] != 'keep' or winner['output_rows'] != r['output_rows']:
+                return ['invalid deduplication target']
+        else:
+            if (r['action'] not in ('keep','review') or winner is not r
+                    or r['output_rows'] != list(range(cursor, cursor + stride))):
+                return ['invalid retained row mapping']
+            cursor += stride
+    seen, stats, flags = set(), defaultdict(Counter), defaultdict(Counter)
+    positions = {k:i if layout == 'long' else 0 for i,k in enumerate(fields)}
+    for e in log:
+        ref, name, pos = e['row_ref'], e['column'], e['output_row']
+        r = rows_by_ref.get(ref)
+        if (not r or r['action'] == 'deduplicate' or name not in positions
+                or (ref,name) in seen or pos != r['output_rows'][positions[name]]
+                or any(e[k] != r[k] for k in ('key','source_file','source_table','source_row'))):
+            return ['event source or output coordinate mismatch']
+        seen.add((ref,name))
+        out = clean[pos-1]
+        values = (dict(field=name, value=e['cleaned_value'], flag=e['flag'], unit=e['target_unit'])
+                  if layout == 'long' else {name:e['cleaned_value'], name+'_flag':e['flag']})
+        if (any(out.get(k, ABSENT) != v for k,v in values.items())
+                or any(out[k] != v for k,v in e['key'].items() if k in out and k not in values)
+                or e['rule_id'] != fields[name]['rule_id'] or e['basis'] != fields[name]['basis']):
+            return ['output value, sample or field rule mismatch']
+        f = stats[name]
+        f['total'] += 1
+        f['non_numeric'] += not e['valid']
+        f['out_of_range'] += e['valid'] and e['flag'] in ('low','high')
+        for k in ('missing','converted','changed'):
+            f[k] += e[k]
+        flags[name][e['flag']] += 1
+    for name,m in fields.items():
+        if (dict(flags[name]) != dict(m['flags']) or
+                any(v != m.get(k) for k,v in stats[name].items() if k!='missing' or k in m)):
+            return ['field counts disagree with events']
+    counts = dict(input_rows=len(mapping), retained_rows=retained, removed_rows=len(mapping)-retained,
+                  output_rows=len(clean), observed_cells=len(log),
+                  review_rows=sum(r['action']=='review' for r in mapping),
+                  review_cells=sum(f['review'] for f in flags.values()),
+                  conversions=sum(f['converted'] for f in stats.values()),
+                  changed_cells=sum(f['changed'] for f in stats.values()))
+    return [k+' disagrees with events' for k,v in counts.items() if report.get(k) != v]

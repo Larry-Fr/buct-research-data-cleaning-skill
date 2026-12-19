@@ -22,7 +22,7 @@ def _token(v):
     if v is None: return {'kind':'null','value':None}
     item={'kind':'empty' if isinstance(v,str) and not v.strip() else 'value','value':str(v),'type':type(v).__name__,'raw_token':str(v)}
     if isinstance(v,Token):
-        mantissa,marker,exp=re.split(r'([eE])',str(v),maxsplit=1)+[None,None] if re.search(r'[eE]',str(v)) else (str(v),None,None)
+        mantissa,marker,exp=re.split(r'([eE])',str(v),maxsplit=1) if re.search(r'[eE]',str(v)) else (str(v),None,None)
         fraction=mantissa.partition('.')[2]
         item.update(json_number=True,has_exponent=bool(marker),exponent=exp if marker else None,trailing_zero_digits=len(fraction)-len(fraction.rstrip('0')) if fraction else 0)
     return item

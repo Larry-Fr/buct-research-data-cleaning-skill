@@ -34,7 +34,7 @@ def _unique(pairs):
     return obj
 
 
-def rows(path, *, sep=None, encoding=None, skip=None, table=None, repair=None, source=None):
+def rows(path, *, sep=None, encoding=None, skip=None, table=None, repair=None, source=None, join_excess=None):
     """Preserve logical record numbers, source tokens and JSON key presence."""
     p = Path(path)
     name = source or p.name
@@ -84,10 +84,17 @@ def rows(path, *, sep=None, encoding=None, skip=None, table=None, repair=None, s
         header = next(items, None)
     if header is not None and len(header) != len(set(header)):
         raise ValueError(f'{name}: repeated column names')
+    # A work order may identify one split field on a particular logical row.
+    if join_excess is not None and (not isinstance(join_excess, dict) or not header
+            or suffix not in ('.csv','.tsv','.txt','.dat') or repair):
+        raise ValueError('join_excess requires a delimited table and explicit row mapping')
     for n, item in enumerate(items, 1):
         if not isinstance(item, dict):
             if not isinstance(item, list) or header is None:
                 raise ValueError(f'{name}:{n} needs field names')
+            if len(item) == len(header)+1 and join_excess and str(n) in join_excess:
+                col = header.index(join_excess[str(n)])
+                item[col:col+2] = [(sep or delimiter).join(item[col:col+2])]
             if len(item) != len(header) and repair:
                 item = repair(item, n)
             if len(item) != len(header):
@@ -121,8 +128,11 @@ def select(records, key, rank):
             [(data[i],data[w]) for i,w in sorted(dropped.items())],ties)
 
 
+_WIDTH = str.maketrans('０１２３４５６７８９．＋－，Ｅｅ', '0123456789.+-,Ee')
+
+
 def measure(raw, *, marks=None, scale=1, offset=0, digits=None, rounding=ROUND_HALF_UP,
-            low=None, high=None, stage='target', decimal='.', zero='ok', converted=None):
+            low=None, high=None, stage='target', decimal='.', zero='ok', converted=None, fullwidth=False):
     """Explicit sentinels only. No guessed unit, grouping separator or imputation."""
     if stage not in ('raw','target','rounded') or decimal not in ('.',','):
         raise ValueError('Unknown QC stage or decimal notation')
@@ -136,6 +146,8 @@ def measure(raw, *, marks=None, scale=1, offset=0, digits=None, rounding=ROUND_H
         return dict(rec,flag=marks[token],reason=f'dictionary {kind} {s!r}')
     if not s:
         return dict(rec,flag='blank' if kind=='text' else kind,reason=f'{kind} without number')
+    if fullwidth:
+        s = s.translate(_WIDTH)
     if scale is None or offset is None:
         return dict(rec,flag='review',reason='unit mapping unresolved')
     try:
