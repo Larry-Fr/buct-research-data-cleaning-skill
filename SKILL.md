@@ -1,36 +1,43 @@
 ---
 name: research-data-cleaning
-description: 清洗已发表科研汇总表、仪器或数据库转录件，处理存储和编码故障、逐指标单位与 QC、缺失标记、复合主键、变更台账与可复跑质量报告。Use for research table cleaning and reconciliation.
+version: phase4-candidate
+description: 清洗已发表科研汇总表和转录数据，保留原始证据，按明确规则生成可复跑交付物。
 ---
 
-# 科研表清洗
+# 科研汇总表清洗
 
-读 case.json、task.md 和实际字典、工单、QC 原件。交付路径、字段、数据类型、状态和计数口径服从案例。不要从论文汇总表反推总体统计量，缺失或无效值不得插补，原文件只读。禁止把 0 当空。
+处理已发表科研汇总表、仪器或数据库转录件。读取案例工单、数据字典和 QC 原件。交付路径、字段、类型、状态和计数口径服从案例。禁止从汇总表反推总体统计量，禁止插补缺失或无效值，禁止把 0 当空值，原始文件只读。
 
-## 写一份能复跑的 Python 程序
+## 默认流程
 
-默认在 /app/work 处理 /input，产物落 /app/output。用原生 Python 直接适配任务，以下是可直接复用的计算核心。按需选择函数，无需额外配置文件。路径按实际挂载调整。
+在输入目录和独立工作目录中运行。只需两步。特殊封闭契约可在同一处理结果上用普通 Python 做最终投影。
 
-```python
-import sys
-from pathlib import Path
-sys.path.insert(0,str(next(p for p in (Path('/skills/weekly-skill/scripts'),Path('skill/scripts')) if (p/'cleaning.py').is_file())))
-from cleaning import rows, cell, measure, select, products, check, ABSENT
-# 示例。替换列名、主键、字典映射和工单依据
-events=[]
-for r in rows('input/source.csv', sep=';'):
-    u=r['unit']
-    events.append(cell(r,(r['batch'],r['sample']),'x',rule='U1',unit=u,target_unit='mg/L',
-                       scale={'mg/L':'1','µg/L':'0.001'}.get(u),digits=2,
-                       marks={'ND':'nd','<LOD':'lod','<LOQ':'loq','-999':'missing'},high='10'))
-clean,log,counts=products(events)
+```text
+python -B scripts/clean_kit.py init --input /input --workdir /work
+填写 /work/clean-spec.json
+python -B scripts/clean_kit.py build --spec /work/clean-spec.json --input /input --out /output
 ```
 
-- rows(path, sep=, encoding=, skip=, table=) 返回字典行，r.ref 为 文件名[:逻辑行号]，SQLite 须指定表。JSON 数字原文含指数与尾零，缺键用 r.get(name, ABSENT)，null 是 None。错列仅在证据明确时用 repair=lambda fields,n: ... 修复。若编码或表范围不明才用 scripts/clean_kit.py inspect --input /input/case.json --workdir /app/work 辅助定位，探测摘要不能代替原件。
-- measure(raw, scale=, offset=, digits=, low=, high=, marks=, decimal='.', stage='target') 返回字典，value 是终值字符串，flag 为 ok、low、high 或指定标记，raw 是原文，target 是未舍入 Decimal（仅有效值），converted 为换算布尔。先分类，乘倍率加偏移，默认换算后舍入前判严格越界，其他时点用 raw 或 rounded，默认 HALF_UP。零标记用 zero=。换算关系未知传 scale=None。按题定制标记、区间与边界。
-- key 只规范化工单允许的部分，保留批次、分组、方法和限定词。select(records,key,rank) 返回保留行、(淘汰行,胜者)列表、未决组，rank 最大唯一者胜，同优先级保留全组。未决组须加来源区分。先去重再计算，跨表关联用键，不用输出行号。
-- 从同一 events 生成数值、台账、字段计数。products 是可选宽表视图。自定义契约直接取事件 ref/key/field/raw/value/flag/rule/reason 等映射，写清淘汰依据与去向。按题区分修改格、动作数、空值分母。合同允许时交付实际脚本和输入指纹。不要添加题外文件。
+`init` 生成 `material-index.json` 和可编辑的 `clean-spec.json` 草案。索引保留文件哈希、编码、分隔符、表名、逻辑行号、字段缺键、null、空串、原始 token 样例和非数值 token。只从明确的数据表选择来源，来源不明确时保持空白并让使用者补齐。再次运行不会覆盖已编辑的规则。
 
-## 交付
+## 规则草案
 
-落盘后一次核对，可直接在程序末尾调用 errors=check(result,required=必填键,files=实际文件列表,counts=[(期望数,实得数)],events=events)，仅修明确错误一次。无需额外运行旧版 audit 或通读参考文档。完成规定标记不自行降级。材料缺失、规则未决和执行失败分别说明，保留已完成成果，按约定报告受限范围。需完整示例时见 FORMAT.md。
+`clean-spec.json` 只填写这些内容。不要添加未定义的配置键。
+
+- `sources` 指定数据文件和可选的 `table`、`encoding`、`sep`、`skip`。
+- `key` 与 `keep` 指定复合主键和原样保留字段。
+- `fields` 为每个目标指标指定 `source`、`rule`、单位、缺失标记、精度和 QC。
+- `dedupe` 可指定主键之外的 `by` 字段和从高到低的 `priority`。缺键、并列或未定义优先级必须保留并标记 review。
+- `layout` 使用 `wide` 或 `long`。`output_contract` 只列题目允许的文件和字段。
+
+字段计算遵循固定顺序。先识别显式缺失标记，再按明确单位换算，再按指定 QC 阈值比较，最后按指定舍入。使用 `Decimal`，保留原始字符串和来源。未知单位、区间或规则冲突保留原值并标记 review，不猜测。
+
+## 自动交付
+
+`build` 从同一批事件生成清洗主表、逐格变更台账、逐行 `record-map`、字段质量报告、输入哈希和复现脚本。生成前做一次基础检查，检查文件可读、明确必填项、行数关系和科研红线。封闭契约只输出允许的文件，不额外塞入诊断材料。
+
+报告区分输入行、保留行、淘汰行、未决行、观察单元格、修改单元格、换算次数、缺失率、非数值率和 QC 异常数。变更台账保留 `raw_value`、清洗值、规则、来源文件、表名、逻辑行号、样本键、动作和原因。被淘汰行记录胜者与优先级依据。
+
+## 原有接口
+
+需要特殊投影时可直接从 `scripts/cleaning.py` 使用 `rows`、`cell`、`measure`、`select` 和 `products`。这些兼容接口不替代默认的 `init → clean-spec → build` 路径。不要引入第三方依赖，不要运行概率去重，不要增加多轮审计。

@@ -447,14 +447,35 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Research data cleaning inspect & read-only audit toolkit")
+    parser = argparse.ArgumentParser(description="Clean scientific tables, trace records and reproduce results")
     sub = parser.add_subparsers(dest="command", required=True)
     p_ins = sub.add_parser("inspect", help="Inspect input case, tables, encoding, dialect, and rules")
     p_ins.add_argument("--input", required=True); p_ins.add_argument("--task"); p_ins.add_argument("--workdir")
     p_aud = sub.add_parser("audit", help="Read-only audit of result.json and output artifacts")
     p_aud.add_argument("--input", required=True); p_aud.add_argument("--output", required=True)
     p_aud.add_argument("--cleaned"); p_aud.add_argument("--report"); p_aud.add_argument("--changelog")
+    p_init = sub.add_parser("init", help="Index materials and prepare clean-spec.json")
+    p_init.add_argument("--input", required=True)
+    p_init.add_argument("--workdir", required=True)
+    p_build = sub.add_parser("build", help="Apply field rules and deliver results")
+    p_build.add_argument("--spec", required=True)
+    p_build.add_argument("--out", required=True)
+    p_build.add_argument("--input", help="Override the input directory for reuse")
     args = parser.parse_args()
+    if args.command in ("init", "build"):
+        import sqlite3
+        try:
+            if args.command == "init":
+                from profile_inputs import initialize
+                summary = initialize(Path(args.input), Path(args.workdir))
+            else:
+                from delivery import build
+                summary = build(args.spec, args.out, args.input)
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        except (ValueError, KeyError, OSError, TypeError, ArithmeticError, LookupError,
+                csv.Error, sqlite3.Error) as exc:
+            parser.error(f"{args.command}: {exc}")
     return cmd_inspect(args) if args.command == "inspect" else cmd_audit(args)
 
 
