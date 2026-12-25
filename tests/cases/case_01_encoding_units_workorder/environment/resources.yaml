@@ -1,5 +1,0 @@
-runtime:
-  python: "3.11"
-  available_tools:
-    - python_stdlib
-  notes: "Minimal sandbox; rely on Python 3.11 standard library only."

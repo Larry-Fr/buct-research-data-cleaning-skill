@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 import sqlite3
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation, localcontext, ROUND_HALF_UP
@@ -129,42 +130,141 @@ def select(records, key, rank):
 
 
 _WIDTH = str.maketrans('０１２３４５６７８９．＋－，Ｅｅ', '0123456789.+-,Ee')
+_SUPERS = str.maketrans('\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u207a\u207b', '0123456789+-')
+_SCI_RE = re.compile(r'^([+\-\u2212]?\d+(?:[.,]\d+)?)\s*[\u00d7\u2715\u00b7\*]\s*10(?:\^|\*\*)?([+\-\u2212\u2070\u00b9\u00b2\u00b3\u2074-\u2079\u207a\u207b0-9]+)$')
+_CENSOR_RE = re.compile(r'^(<=|<|>=|>)\s*(.+)$')
+_UNCERT_RE = re.compile(r'^(.+?)\s*(?:±|\+/-)\s*(.+)$')
+_RANGE_RE = re.compile(r'^([+\-−]?\d+(?:[.,]\d+)?(?:[eE][+\-]?\d+)?)\s*(?:–|—|~|\bto\b)\s*([+\-−]?\d+(?:[.,]\d+)?(?:[eE][+\-]?\d+)?)$')
+_MONTHS = {'jan':1,'feb':2,'mar':3,'apr':4,'may':5,'jun':6,'jul':7,'aug':8,'sep':9,'oct':10,'nov':11,'dec':12}
+
+
+def _norm_num_str(s, decimal='.'):
+    t = s.strip().replace('−', '-')
+    m = _SCI_RE.match(t)
+    if m:
+        t = f"{m.group(1)}e{m.group(2).translate(_SUPERS).replace('−', '-')}"
+    return t.replace(decimal, '.')
+
+
+def _fmt_dec(d, digits, rounding, scale, offset, preserve_trailing=False):
+    with localcontext() as ctx:
+        ctx.prec = max(40, sum(len(x.as_tuple().digits) + abs(x.as_tuple().exponent) for x in (d, scale, offset)) + abs(digits or 0) + 5)
+        target = d * scale + offset
+        final = target if digits is None else target.quantize(Decimal(1).scaleb(-digits), rounding=rounding)
+    shown = format(final, 'f')
+    if digits is None and '.' in shown and (scale != 1 or offset != 0) and not preserve_trailing:
+        shown = shown.rstrip('0').rstrip('.')
+    return target, final, shown
+
+
+def _parse_date(s):
+    t = s.strip()
+    m = re.fullmatch(r'(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})', t)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f'{y:04d}-{mo:02d}-{d:02d}', None
+    m = re.fullmatch(r'(\d{1,2})[-/\s]([A-Za-z]{3})[-/\s,](\d{4})', t)
+    if m and m.group(2).lower() in _MONTHS:
+        return f'{int(m.group(3)):04d}-{_MONTHS[m.group(2).lower()]:02d}-{int(m.group(1)):02d}', None
+    m = re.fullmatch(r'(\d{1,2})[-/](\d{1,2})[-/](\d{4})', t)
+    if m:
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if a <= 12 and b <= 12 and a != b:
+            return None, 'AMBIGUOUS_DATE'
+        mo, d = (a, b) if b > 12 else (b, a)
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f'{y:04d}-{mo:02d}-{d:02d}', None
+    return None, 'invalid date'
 
 
 def measure(raw, *, marks=None, scale=1, offset=0, digits=None, rounding=ROUND_HALF_UP,
-            low=None, high=None, stage='target', decimal='.', zero='ok', converted=None, fullwidth=False):
+            low=None, high=None, stage='target', decimal='.', zero='ok', converted=None, fullwidth=False,
+            documented_zero_code=False, preserve_censored_bound=False, preserve_trailing_zeros=False, field_type=None):
     """Explicit sentinels only. No guessed unit, grouping separator or imputation."""
-    if stage not in ('raw','target','rounded') or decimal not in ('.',','):
+    if stage not in ('raw', 'target', 'rounded') or decimal not in ('.', ','):
         raise ValueError('Unknown QC stage or decimal notation')
     original = None if raw is ABSENT else raw
     kind = ('absent' if raw is ABSENT else 'null' if raw is None else
-            'number' if isinstance(raw,(Token,int,float,Decimal)) and not isinstance(raw,bool) else 'text')
-    rec = dict(raw=original,kind=kind,value='',valid=False,converted=False)
+            'number' if isinstance(raw, (Token, int, float, Decimal)) and not isinstance(raw, bool) else 'text')
+    rec = dict(raw=original, kind=kind, value='', valid=False, converted=False)
     s = '' if raw is ABSENT or raw is None else str(raw).strip()
     token = raw if raw is ABSENT or raw is None else s
     if marks and token in marks:
-        return dict(rec,flag=marks[token],reason=f'dictionary {kind} {s!r}')
+        is_zero_token = False
+        if not documented_zero_code and kind in ('number', 'text') and s:
+            try:
+                is_zero_token = Decimal(_norm_num_str(s, decimal)) == 0
+            except InvalidOperation:
+                is_zero_token = False
+        if not is_zero_token:
+            return dict(rec, flag=marks[token], reason=f'dictionary {kind} {s!r}')
     if not s:
-        return dict(rec,flag='blank' if kind=='text' else kind,reason=f'{kind} without number')
+        return dict(rec, flag='blank' if kind == 'text' else kind, reason=f'{kind} without number')
     if fullwidth:
         s = s.translate(_WIDTH)
+    if field_type == 'date':
+        iso, err = _parse_date(s)
+        if err:
+            return dict(rec, flag='review', reason=err)
+        return dict(rec, value=iso, flag='ok', valid=True, converted=(s != iso), reason=f'date {s} -> {iso}')
     if scale is None or offset is None:
-        return dict(rec,flag='review',reason='unit mapping unresolved')
-    try:
-        x = Decimal(s.replace('−','-').replace(decimal,'.'))
-    except InvalidOperation:
-        return dict(rec,flag='review',reason='not a scalar, retain source')
-    if not x.is_finite():
-        return dict(rec,flag='invalid',reason='non-finite')
-    a,b = Decimal(str(scale)), Decimal(str(offset))
+        return dict(rec, flag='review', reason='unit mapping unresolved')
+    a, b = Decimal(str(scale)), Decimal(str(offset))
     if not (a.is_finite() and b.is_finite()) or not a:
         raise ValueError('Expected a finite nonzero scale and finite offset')
-    with localcontext() as ctx:
-        ctx.prec = max(40,sum(len(d.as_tuple().digits)+abs(d.as_tuple().exponent) for d in (x,a,b))
-                       +abs(digits or 0)+5)
-        target = x*a + b
-        final = target if digits is None else target.quantize(Decimal(1).scaleb(-digits),rounding=rounding)
-    v = {'raw':x, 'target':target, 'rounded':final}[stage]
+    cm = _CENSOR_RE.match(s)
+    if cm:
+        op, rhs = cm.group(1), cm.group(2)
+        try:
+            bx = Decimal(_norm_num_str(rhs, decimal))
+            if bx.is_finite():
+                _, _, bshown = _fmt_dec(bx, digits, rounding, a, b, preserve_trailing_zeros)
+                cflag = 'below_lod' if op in ('<', '<=') else 'above_uloq'
+                out = dict(rec, flag=cflag, converted=(a != 1 or b != 0),
+                           reason=f'censored {op} {bx} -> {op} {bshown}', censored_bound=f'{op}{bshown}')
+                if preserve_censored_bound:
+                    out['bound'] = f'{op}{bshown}'
+                return out
+        except InvalidOperation:
+            pass
+    um = _UNCERT_RE.match(s)
+    if um:
+        try:
+            cx = Decimal(_norm_num_str(um.group(1), decimal))
+            ex = Decimal(_norm_num_str(um.group(2), decimal))
+            if cx.is_finite() and ex.is_finite() and ex >= 0:
+                ct, cf, cshown = _fmt_dec(cx, digits, rounding, a, b, preserve_trailing_zeros)
+                _, _, eshown = _fmt_dec(ex, digits, rounding, abs(a), Decimal(0), preserve_trailing_zeros)
+                shown = f'{cshown} ± {eshown}'
+                flag = zero if cx == 0 else 'ok'
+                cv = {'raw': cx, 'target': ct, 'rounded': cf}[stage]
+                if low is not None and cv < Decimal(str(low)): flag = 'low'
+                if high is not None and cv > Decimal(str(high)): flag = 'high'
+                return dict(rec, value=shown, flag=flag, valid=True, target=ct,
+                            reason=f'uncertainty {cx}±{ex} -> {shown}', converted=(a != 1 or b != 0) if converted is None else bool(converted))
+        except InvalidOperation:
+            pass
+    rm = _RANGE_RE.match(s)
+    if rm:
+        try:
+            lx, hx = Decimal(_norm_num_str(rm.group(1), decimal)), Decimal(_norm_num_str(rm.group(2), decimal))
+            if lx.is_finite() and hx.is_finite():
+                _, _, lshown = _fmt_dec(lx, digits, rounding, a, b, preserve_trailing_zeros)
+                _, _, hshown = _fmt_dec(hx, digits, rounding, a, b, preserve_trailing_zeros)
+                shown = f'{lshown} – {hshown}'
+                return dict(rec, value=shown, flag='ok', valid=True,
+                            reason=f'interval {lx}–{hx} -> {shown}', converted=(a != 1 or b != 0) if converted is None else bool(converted))
+        except InvalidOperation:
+            pass
+    try:
+        x = Decimal(_norm_num_str(s, decimal))
+    except InvalidOperation:
+        return dict(rec, flag='review', reason='not a scalar, retain source')
+    if not x.is_finite():
+        return dict(rec, flag='invalid', reason='non-finite')
+    target, final, shown = _fmt_dec(x, digits, rounding, a, b, preserve_trailing_zeros)
+    v = {'raw': x, 'target': target, 'rounded': final}[stage]
     flag = zero if x == 0 else 'ok'
     if low is not None and v < Decimal(str(low)):
         flag = 'low'
@@ -175,11 +275,8 @@ def measure(raw, *, marks=None, scale=1, offset=0, digits=None, rounding=ROUND_H
         why += f', {rounding}({digits})'
     if low is not None or high is not None:
         why += f', QC {stage} {v} in [{low},{high}]? {flag}'
-    shown = format(final,'f')
-    if digits is None and '.' in shown and (a != 1 or b != 0):
-        shown = shown.rstrip('0').rstrip('.')
-    rec.update(value=shown,flag=flag,valid=True,target=target,reason=why,
-               converted=(a!=1 or b!=0) if converted is None else bool(converted))
+    rec.update(value=shown, flag=flag, valid=True, target=target, reason=why,
+               converted=(a != 1 or b != 0) if converted is None else bool(converted))
     return rec
 
 

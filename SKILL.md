@@ -24,13 +24,13 @@ python -B scripts/clean_kit.py build --spec /work/clean-spec.json --input /input
 
 `clean-spec.json` 只填写这些内容。不要添加未定义的配置键。
 
-- `sources` 指定数据文件和可选的 `table`、`encoding`、`sep`、`skip`。
-- `key` 与 `keep` 指定复合主键和原样保留字段。
-- `fields` 为每个目标指标指定 `source`、`rule_id`、可选 `basis`、单位、缺失标记、精度和 QC。
-- `dedupe` 可指定主键之外的 `by` 字段和从高到低的 `priority`。缺键、并列或未定义优先级必须保留并标记 review。
+- `sources` 指定数据文件和可选的 `table`、`encoding`、`sep`、`skip`、`decimal`。
+- `key` 与 `keep` 指定复合主键和原样保留字段（`>=16` 位整数 ID 或前导零编码须作文本保留）。
+- `fields` 为每个目标指标指定 `source`、`rule_id`、可选 `basis`、单位、缺失标记、精度、QC 与可选 `field_type`（`"date"`）。
+- `dedupe` 可指定 `by`/`priority` 或 `tie_breaker: "most_complete"`（顺序无关内容裁决）。缺键、并列或未定义优先级必须保留并标记 `review`。
 - `layout` 使用 `wide` 或 `long`。`output_contract` 只列题目允许的文件和字段。
 
-字段计算遵循固定顺序。先识别显式缺失标记，再按明确单位换算，再按指定 QC 阈值比较，最后按指定舍入。使用 `Decimal`，保留原始字符串和来源。未知单位、区间或规则冲突保留原值并标记 review，不猜测。
+字段计算遵循固定顺序。先识别显式缺失标记与截尾限（`< LOD`/`> ULOQ` 保留边界不插补），再按明确单位做 `Decimal` 换算（支持排版科学计数法 `1.20×10⁻³`、区间与 `±` 不确定度双分量仿射换算，偏移量不加到误差宽度），再按指定 QC 阈值比较，最后按指定舍入。默认真零守卫禁止把 `0` 误当缺失哨兵；无歧义日期转 `YYYY-MM-DD`，月日歧义保留原文并标 `AMBIGUOUS_DATE`。局部歧义记入 `warnings` 不误降级整表 `status`。
 
 ### 直接套用的字段写法
 

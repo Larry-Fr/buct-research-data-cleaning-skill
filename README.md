@@ -1,33 +1,52 @@
-# 科研数据清洗与处理 · F 版
+# 科研汇总表清洗引擎（Research Data Cleaning Skill）
 
-适用于已发表汇总表及故障转录数据。使用 Python 3.11 标准库，保留原始值、样本归属、单位换算依据和质量标记。
+面向**已发表科研汇总表与仪器/数据库转录数据**的声明式清洗、单元格级溯源与可复现交付工具（100% Python 3.9+ 标准库，零第三方依赖）。
 
-- [SKILL.md](SKILL.md) 说明 Agent 如何读取字典和工单，填写规则并按案例交付。
-- [FORMAT.md](FORMAT.md) 提供数据规则、示例和适用边界。
-- [scripts/cleaning.py](scripts/cleaning.py) 提供保真读取、十进制换算、去重、台账生成和基本检查。
-- [SUBMISSION.md](SUBMISSION.md) 记录本地对照结果。原有 inspect 和 audit 命令保留兼容。
+## 环境要求
 
-默认运行 init 和 build，见 [命令和最小规则](SUBMISSION.md)。
+- **Python 3.9+**（仅使用标准库，无需 `pip install`）
+- 建议以 `python -B` 运行以避免生成 `__pycache__`
 
-## 示例与回归
+## 快速开始（3 步闭环）
 
-在仓库根目录运行 python -B scripts/example.py 查看匿名教学示例。
+```bash
+# 1. 只读画像：检测编码/BOM/分隔符/前置注释、小数记号分布、长 ID 与字段样例
+python -B scripts/clean_kit.py init --input ./input --workdir ./work
 
-测试按参赛工作区的目录结构查找脚本。以下代码从仓库根目录运行，在临时目录复现该结构，结束后自动清理。
+# 2. 按数据字典与清洗工单编辑 ./work/clean-spec.json
 
-~~~python
-import shutil
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
+# 3. 声明式清洗、行/格级对账与可复现交付
+python -B scripts/clean_kit.py build --spec ./work/clean-spec.json --input ./input --out ./output
 
-with tempfile.TemporaryDirectory() as temp:
-    root = Path(temp)
-    shutil.copytree("tests", root / "tests")
-    shutil.copytree("scripts", root / "submission" / "scripts")
-    subprocess.run(
-        [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
-        cwd=root, check=True,
-    )
-~~~
+# 4. 独立重建复核（使用产出中的 reproduce_clean.py）
+python -B ./output/reproduce_clean.py ./input ./output_recheck
+```
+
+## `clean-spec.json` 核心字段说明
+
+| 字段 | 作用 | 说明 |
+| --- | --- | --- |
+| `sources` | 输入数据文件列表 | 支持 `path`、`table`、`encoding`、`sep`、`skip`、`decimal`（`.`/`,`)、`join_excess` |
+| `key` / `keep` | 主键与透传保留列 | `>=16` 位整数 ID 与前导零编码须作文本保留 |
+| `fields` | 指标清洗规则字典 | 支持 `source`、`rule_id`、`basis`、`units`/`target_unit`、`marks`、`digits`、`low`/`high`、`field_type`（`"date"`）、`documented_zero_code`、`preserve_censored_bound` |
+| `dedupe` | 重复主键消解策略 | 支持 `by` + `priority` 或顺序无关 `tie_breaker: "most_complete"`；未知优先级/平局默认保留标 `review` |
+| `layout` | 输出表形态 | `"wide"`（宽表）或 `"long"`（长表） |
+| `output_contract` | 交付契约映射 | 支持 `cleaned_table`、`change_log`、`record_map`、`quality_report`、`reproduce`、`result`（`metadata`/`links`/`inline`） |
+
+## 核心科研红线
+
+1. **严禁插补**：缺失、空白、无效哨兵与截尾限（`< LOD`/`> ULOQ`）只分类标记，绝不填补数值。
+2. **真零守卫**：未显式声明 `documented_zero_code: true` 时，实测 `0`/`0.0` 绝不被误判为空值或哨兵。
+3. **双分量保真**：区间（`10 – 20`）与不确定度（`12.4 ± 0.8`）做仿射换算时，偏移量不加到 `±` 误差宽度。
+4. **局部软告警不误降级**：日期歧义（`AMBIGUOUS_DATE`）、未知单位等保留原文并记入 `warnings`，不擅自删除或误判整表失败。
+
+## 验证与示例
+
+- 运行正负向自测（含路径越界、坏编码、未决去重组与错列拦截验证）：`python -B -m unittest discover -s tests -p "test_*.py" -v`
+- 运行可执行对照基准（对比真实朴素脚本与 H 版引擎，含动态构造 UTF-16/GB18030/SQLite 压测）：`python -B benchmarks/run_benchmark.py`
+- 离线演示案例：`examples/water_quality_case/`
+
+## 已知边界与 CLI 兼容说明
+
+- **不自动猜测未授权规则**：未知单位、未声明的错列、月日歧义（`AMBIGUOUS_DATE`）和并列去重组一律保留原值并标记 `review`，且任何前置校验失败均不会在输出目录留下半成品文件。
+- **CLI 兼容路线**：`init → clean-spec.json → build` 为当前推荐默认工作流；历史 `inspect` / `audit` 子命令及 `scripts/cleaning.py` 底层函数接口长期保留用于向后兼容与定制 Python 投影。

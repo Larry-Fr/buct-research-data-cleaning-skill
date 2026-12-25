@@ -1,0 +1,5 @@
+sample_id,site_code,collected_date,collected_date_flag,conc,conc_flag
+001,SITE-A,2024-03-15,ok,1.20,ok
+002,SITE-B,2024-03-15,ok,,below_lod
+003,SITE-C,,review,0.00,zero
+004,SITE-D,2024-03-18,ok,12.40 ± 0.80,ok

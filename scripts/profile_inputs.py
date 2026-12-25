@@ -68,15 +68,20 @@ def _scan(p,root,table=None):
     fields=sorted(set().union(*(r.keys() for r in rs))) if rs else []
     field_stats={}
     for f in fields:
-        c=Counter(); examples=[]
+        c=Counter(); examples=[]; dot_n=comma_n=long_id_n=0
         for r in rs:
             v=r.get(f,ABSENT); k='absent' if v is ABSENT else 'null' if v is None else 'empty' if v=='' else 'value'
             c[k]+=1
+            if k=='value':
+                sv=str(v).strip()
+                if re.fullmatch(r'[+\-−]?\d+\.\d+(?:[eE][+\-]?\d+)?',sv): dot_n+=1
+                if re.fullmatch(r'[+\-−]?\d+,\d+(?:[eE][+\-]?\d+)?',sv): comma_n+=1
+                if re.fullmatch(r'\d{16,}',sv) or (re.fullmatch(r'0\d+',sv) and len(sv)>1): long_id_n+=1
             if len(examples)<5: examples.append({'row':r.number,'ref':r.ref,'raw':_token(v)})
-        field_stats[f]={'counts':dict(c),'examples':examples}
+        field_stats[f]={'counts':dict(c),'decimal_hints':{'dot':dot_n,'comma':comma_n},'identifier_or_leading_zero_count':long_id_n,'examples':examples}
     return {'table':table,'rows':len(rs),'fields':fields,'field_stats':field_stats}
 
-def initialize(input_path,workdir):
+def initialize(input_path,workdir,case_path=None):
     root=Path(input_path).resolve(); work=Path(workdir).resolve(); work.mkdir(parents=True,exist_ok=True)
     if not root.is_dir(): raise ValueError('input must be a directory')
     candidates=[_candidate(p,root) for p in _files(root,work)]
@@ -84,7 +89,16 @@ def initialize(input_path,workdir):
     selected=[]
     if len(plausible)==1 and not plausible[0].get('tables'):
         selected=[{'path':plausible[0]['path'],'encoding':plausible[0].get('encoding'),'sep':plausible[0].get('delimiter'),'skip':plausible[0].get('skip')}]
-    index={'input_root':'.','files':candidates,'candidate_sources':plausible,'selected_sources':selected}
+    case_summary=None
+    cp=Path(case_path) if case_path else (root/'case.json' if (root/'case.json').is_file() else None)
+    if cp and cp.is_file():
+        try:
+            cobj=json.loads(cp.read_text(encoding='utf-8-sig'))
+            if isinstance(cobj,dict):
+                case_summary={k:cobj.get(k) for k in ('case_id','output_contract','status') if k in cobj}
+        except Exception:
+            pass
+    index={'input_root':'.','case_summary':case_summary,'files':candidates,'candidate_sources':plausible,'selected_sources':selected}
     (work/'material-index.json').write_text(_json(index),encoding='utf-8')
     spec_path=work/'clean-spec.json'
     if spec_path.exists():

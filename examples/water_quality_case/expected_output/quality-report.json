@@ -1,0 +1,57 @@
+{
+  "input_rows": 5,
+  "retained_rows": 4,
+  "output_rows": 4,
+  "removed_rows": 1,
+  "resolved_groups": 1,
+  "unresolved_groups": 0,
+  "review_rows": 0,
+  "review_cells": 1,
+  "observed_cells": 8,
+  "changed_cells": 7,
+  "conversions": 3,
+  "warnings": [
+    {
+      "row_ref": "water_summary_2024.csv:4",
+      "column": "collected_date",
+      "flag": "review",
+      "reason": "AMBIGUOUS_DATE"
+    }
+  ],
+  "fields": {
+    "collected_date": {
+      "total": 4,
+      "non_numeric": 1,
+      "converted": 2,
+      "changed": 3,
+      "out_of_range": 0,
+      "flags": {
+        "ok": 3,
+        "review": 1
+      },
+      "target_unit": null,
+      "rule_id": "T1",
+      "basis": "ISO date normalization",
+      "non_numeric_rate": 0.25
+    },
+    "conc": {
+      "total": 4,
+      "non_numeric": 1,
+      "converted": 1,
+      "changed": 4,
+      "out_of_range": 0,
+      "flags": {
+        "ok": 2,
+        "below_lod": 1,
+        "zero": 1
+      },
+      "target_unit": "µg/L",
+      "rule_id": "U1",
+      "basis": "Table 2 unit dict",
+      "non_numeric_rate": 0.25
+    }
+  },
+  "inputs": {
+    "water_summary_2024.csv": "6cf0cc4b5aa72449581b8bec23903efb2c5067de8809650fa24b0a46b17f5f1a"
+  }
+}
