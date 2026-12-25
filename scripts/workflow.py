@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from pathlib import Path
 
-from cleaning import ABSENT, cell, fingerprint, rows, select, _unique, _WIDTH, _SCI_RE, _UNCERT_RE, _RANGE_RE
+from cleaning import ABSENT, cell, fingerprint, rows, select, _unique, _WIDTH, _SCI_RE, _UNCERT_RE, _RANGE_RE, _split_inline_unit
 
 
 def read_spec(path):
@@ -169,9 +169,10 @@ def _options(field, cfg, columns):
     if 'basis' in cfg and (not isinstance(cfg['basis'], str) or not cfg['basis'].strip()):
         raise ValueError(f'{field}: basis must be non-empty when supplied')
     if 'unit_column' in cfg or 'units' in cfg:
-        if (cfg.get('unit_column') not in columns or not isinstance(cfg.get('units'), dict)
-                or not cfg.get('target_unit') or {'unit','scale','offset'} & cfg.keys()):
-            raise ValueError(f'{field}: use unit_column, units and target_unit together')
+        has_uc = 'unit_column' in cfg
+        if ((has_uc and cfg.get('unit_column') not in columns) or not isinstance(cfg.get('units'), dict)
+                or not cfg.get('target_unit') or {'unit', 'scale', 'offset'} & cfg.keys()):
+            raise ValueError(f'{field}: use units with target_unit (and optional valid unit_column)')
         for unit, v in cfg['units'].items():
             if not unit.strip():
                 raise ValueError(f'{field}: unspecified unit')
@@ -195,30 +196,38 @@ def _observe(r, key, name, cfg, options):
     if 'decimal' not in cfg and getattr(r, '_decimal', None):
         params['decimal'] = r._decimal
     src = cfg.get('source', name)
-    if 'unit_column' in cfg:
-        unit = r.get(cfg['unit_column'])
-        factor = cfg['units'].get(str(unit).strip()) if unit is not None else None
-        params['unit'] = unit
-        if isinstance(factor, dict):
-            params.update(factor)
+    if 'units' in cfg:
+        params['units_map'] = cfg['units']
+        if 'unit_column' in cfg:
+            unit = r.get(cfg['unit_column'])
+            factor = cfg['units'].get(str(unit).strip()) if unit is not None else None
+            params['unit'] = unit
+            params['col_unit'] = unit
+            if isinstance(factor, dict):
+                params.update(factor)
+            else:
+                params['scale'] = factor
         else:
-            params['scale'] = factor
+            params['scale'] = None
     raw = r.get(src, ABSENT)
     event = cell(r, key, src, column=name,
                  rule=cfg.get('rule_id', cfg.get('rule')),
                  **params)
+    if event.get('inline_unit') and not event.get('unit'):
+        event['unit'] = event['inline_unit']
     # Decimal accepts separators like 1_2. No implicit cleaning of damaged numbers.
     if event['valid'] and cfg.get('field_type') != 'date':
         text = str(raw).strip()
         if cfg.get('fullwidth'):
             text = text.translate(_WIDTH)
+        text, _ = _split_inline_unit(text, cfg.get('units'))
         dec_sep = params.get('decimal', '.')
         is_special = bool(_SCI_RE.match(text) or _UNCERT_RE.match(text) or _RANGE_RE.match(text))
         if (not is_special and not _NUMERIC.fullmatch(text)) or '_' in text or (dec_sep == ',' and '.' in text):
             event.update(valid=False, value='', flag='review', converted=False,
                          reason='unexpected number notation')
-        elif params.get('unit') is not None and params.get('target_unit') is not None:
-            event['converted'] |= str(params['unit']).strip() != params['target_unit']
+        elif event.get('unit') is not None and params.get('target_unit') is not None:
+            event['converted'] |= str(event['unit']).strip() != params['target_unit']
     return event
 
 
@@ -235,7 +244,7 @@ def execute(spec, root):
     if layout not in ('wide', 'long'):
         raise ValueError('layout must be wide or long')
     generated = (['field','value','flag','unit'] if layout == 'long' else
-                 [c for name in fields for c in (name, name + '_flag')])
+                 [c for name, cfg in fields.items() for c in ((name, name + '_flag', name + '_bound') if cfg.get('preserve_censored_bound') else (name, name + '_flag'))])
     _names(keep + generated, 'keep and output')
     data, inputs = _load(spec, root)
     columns = set().union(*(r.keys() for r in data))
@@ -272,6 +281,8 @@ def execute(spec, root):
                 pos = len(clean)
             else:
                 base[name], base[name+'_flag'] = value, flag
+                if cfg.get('preserve_censored_bound'):
+                    base[name+'_bound'] = e.get('bound', '')
                 pos = start
             before = '' if e['raw'] is None else str(e['raw'])
             changed = before != value or e['converted']

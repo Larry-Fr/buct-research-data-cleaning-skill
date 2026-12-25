@@ -1,19 +1,36 @@
 {
-  "benchmark_version": "H2-executable",
+  "benchmark_version": "v7-I-executable-matrix",
   "total_cases": 4,
   "skill_pass_count": 4,
   "total_expected_cells": 10,
   "skill_total_error_cells": 0,
   "naive_total_error_cells": 9,
   "naive_total_file_crashes": 2,
+  "controlled_comparison": {
+    "naive_no_check_baseline_detected": "0/8",
+    "skill_detected": "8/8",
+    "legitimate_row_reorder_false_positives": 0,
+    "legitimate_true_zero_false_positives": 0,
+    "faults": {
+      "F1_inline_sci_unit": true,
+      "F2_true_zero_guard": true,
+      "F3_censored_no_imputation_with_bound": true,
+      "F4_affine_uncertainty_integrity": true,
+      "F5_unit_conflict_guard": true,
+      "F6_ambiguous_date_isolation": true,
+      "F7_many_to_many_join_guard": true,
+      "F8_disk_verify_input_immutability": true
+    }
+  },
   "cases": [
     {
-      "case": "bench_01_sci_and_zero_guard",
+      "case": "bench_01_inline_sci_zero_bound",
       "input_rows": 3,
       "output_rows": 3,
       "expected_cells": 3,
       "skill_error_cells": 0,
-      "skill_elapsed_ms": 75.14,
+      "disk_verify_pass": true,
+      "skill_elapsed_ms": 108.02,
       "reproduce_sha256_match": true,
       "naive_error_cells": 3,
       "naive_file_crashes": 0
@@ -24,7 +41,8 @@
       "output_rows": 2,
       "expected_cells": 2,
       "skill_error_cells": 0,
-      "skill_elapsed_ms": 75.96,
+      "disk_verify_pass": true,
+      "skill_elapsed_ms": 108.21,
       "reproduce_sha256_match": true,
       "naive_error_cells": 2,
       "naive_file_crashes": 0
@@ -35,7 +53,8 @@
       "output_rows": 2,
       "expected_cells": 2,
       "skill_error_cells": 0,
-      "skill_elapsed_ms": 69.11,
+      "disk_verify_pass": true,
+      "skill_elapsed_ms": 89.98,
       "reproduce_sha256_match": true,
       "naive_error_cells": 1,
       "naive_file_crashes": 0
@@ -46,7 +65,8 @@
       "output_rows": 3,
       "expected_cells": 3,
       "skill_error_cells": 0,
-      "skill_elapsed_ms": 121.02,
+      "disk_verify_pass": true,
+      "skill_elapsed_ms": 104.45,
       "reproduce_sha256_match": true,
       "naive_error_cells": 3,
       "naive_file_crashes": 2

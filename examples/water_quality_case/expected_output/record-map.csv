@@ -1,6 +1,0 @@
-row_ref,source_file,source_table,source_row,key,action,winner_ref,rule_id,reason,output_rows
-water_summary_2024.csv:1,water_summary_2024.csv,,1,"{""sample_id"":""001""}",keep,water_summary_2024.csv:1,D1,"revision=final, winner revision=final",[1]
-water_summary_2024.csv:2,water_summary_2024.csv,,2,"{""sample_id"":""001""}",deduplicate,water_summary_2024.csv:1,D1,"revision=draft, winner revision=final",[1]
-water_summary_2024.csv:3,water_summary_2024.csv,,3,"{""sample_id"":""002""}",keep,water_summary_2024.csv:3,,unique key,[2]
-water_summary_2024.csv:4,water_summary_2024.csv,,4,"{""sample_id"":""003""}",keep,water_summary_2024.csv:4,,unique key,[3]
-water_summary_2024.csv:5,water_summary_2024.csv,,5,"{""sample_id"":""004""}",keep,water_summary_2024.csv:5,,unique key,[4]

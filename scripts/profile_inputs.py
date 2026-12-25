@@ -100,13 +100,24 @@ def initialize(input_path,workdir,case_path=None):
             pass
     index={'input_root':'.','case_summary':case_summary,'files':candidates,'candidate_sources':plausible,'selected_sources':selected}
     (work/'material-index.json').write_text(_json(index),encoding='utf-8')
+    summary_lines=['# Input Profile Summary','','| Path | Format | Encoding | Sep | Rows | Decimal (./,) | LongID/ZeroPad |','| --- | --- | --- | --- | ---: | --- | ---: |']
+    for c in plausible:
+        fs=c.get('field_stats',{})
+        dots=sum(v.get('decimal_hints',{}).get('dot',0) for v in fs.values())
+        commas=sum(v.get('decimal_hints',{}).get('comma',0) for v in fs.values())
+        lids=sum(v.get('identifier_or_leading_zero_count',0) for v in fs.values())
+        summary_lines.append(f"| `{c['path']}` | {c.get('format','')} | {c.get('encoding','')} | `{c.get('delimiter','')}` | {c.get('rows',0)} | {dots}/{commas} | {lids} |")
+    (work/'profile-summary.md').write_text('\n'.join(summary_lines)+'\n',encoding='utf-8')
     spec_path=work/'clean-spec.json'
     if spec_path.exists():
         spec=json.loads(spec_path.read_text(encoding='utf-8-sig'))
     else:
-        spec={'input':'.','sources':selected,'key':[],'keep':[],'fields':{},'layout':'wide','output_contract':{'cleaned_table':'cleaned.csv','change_log':'change-log.csv','record_map':'record-map.csv','quality_report':'quality-report.json','reproduce':'reproduce_clean.py'}}
+        contract={'cleaned_table':'cleaned.csv','change_log':'change-log.csv','record_map':'record-map.csv','quality_report':'quality-report.json','reproduce':'reproduce_clean.py'}
+        if isinstance(case_summary,dict) and case_summary.get('case_id'):
+            contract['result']={'path':'result.json','metadata':{'case_id':case_summary['case_id'],'status':'success'},'links':{'cleaned_table':'cleaned_table','change_log':'change_log','record_map':'record_map','quality_report':'quality_report'}}
+        spec={'input':'.','sources':selected,'key':[],'keep':[],'fields':{},'layout':'wide','output_contract':contract}
         spec_path.write_text(_json(spec),encoding='utf-8')
-    return {'workdir':str(work),'files':len(candidates),'candidate_sources':len(plausible),'selected_sources':len(selected),'spec':spec_path.name,'index':'material-index.json'}
+    return {'workdir':str(work),'files':len(candidates),'candidate_sources':len(plausible),'selected_sources':len(selected),'spec':spec_path.name,'index':'material-index.json','summary':'profile-summary.md'}
 
 if __name__=='__main__':
     import argparse

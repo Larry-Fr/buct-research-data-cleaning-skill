@@ -50,12 +50,7 @@ def _reproduction(spec):
              'RECIPE_JSON = ' + repr(_json(recipe))]
     for module in ('table_probe', 'cleaning', 'workflow', 'delivery'):
         source = here.with_name(module+'.py').read_text(encoding='utf-8')
-        # Include only the decoder and delimiter functions from the legacy probe.
-        if module == 'table_probe':
-            source = (source[:source.index('SCHEMA_META_KEYS =')] +
-                      source[source.index('MOJIBAKE_RE ='):source.index('def load_json_sig')] +
-                      source[source.index('def probe_encoding'):source.index('def parse_delimited_table')])
-        local = ('from __future__ import ', 'from table_probe import ', 'from cleaning import ',
+        local = ('#!/usr/bin/env', 'from __future__ import ', 'from table_probe import ', 'from cleaning import ',
                  'from workflow import ')
         parts.append('\n'.join(line for line in source.splitlines() if not line.startswith(local)))
     parts.append("""if __name__ == '__main__':

@@ -1,9 +1,0 @@
-row_ref,source_file,source_table,source_row,key,output_row,column,source_column,kind,raw_value,cleaned_value,source_unit,target_unit,flag,converted,changed,valid,rule_id,basis,missing,reason
-water_summary_2024.csv:1,water_summary_2024.csv,,1,"{""sample_id"":""001""}",1,collected_date,collected_date,text,2024/03/15,2024-03-15,,,ok,True,True,True,T1,ISO date normalization,False,date 2024/03/15 -> 2024-03-15
-water_summary_2024.csv:1,water_summary_2024.csv,,1,"{""sample_id"":""001""}",1,conc,conc,text,1.20×10⁻³,1.20,mg/L,µg/L,ok,True,True,True,U1,Table 2 unit dict,False,"0.00120 × 1000 + 0 = 1.20000, ROUND_HALF_UP(2), QC target 1.20000 in [0,15]? ok"
-water_summary_2024.csv:3,water_summary_2024.csv,,3,"{""sample_id"":""002""}",2,collected_date,collected_date,text,15-Mar-2024,2024-03-15,,,ok,True,True,True,T1,ISO date normalization,False,date 15-Mar-2024 -> 2024-03-15
-water_summary_2024.csv:3,water_summary_2024.csv,,3,"{""sample_id"":""002""}",2,conc,conc,text,< 0.50,,µg/L,µg/L,below_lod,False,True,False,U1,Table 2 unit dict,False,censored < 0.50 -> < 0.50
-water_summary_2024.csv:4,water_summary_2024.csv,,4,"{""sample_id"":""003""}",3,collected_date,collected_date,text,03/04/2024,,,,review,False,True,False,T1,ISO date normalization,False,AMBIGUOUS_DATE
-water_summary_2024.csv:4,water_summary_2024.csv,,4,"{""sample_id"":""003""}",3,conc,conc,text,0,0.00,µg/L,µg/L,zero,False,True,True,U1,Table 2 unit dict,False,"0 × 1 + 0 = 0, ROUND_HALF_UP(2), QC target 0 in [0,15]? zero"
-water_summary_2024.csv:5,water_summary_2024.csv,,5,"{""sample_id"":""004""}",4,collected_date,collected_date,text,2024-03-18,2024-03-18,,,ok,False,False,True,T1,ISO date normalization,False,date 2024-03-18 -> 2024-03-18
-water_summary_2024.csv:5,water_summary_2024.csv,,5,"{""sample_id"":""004""}",4,conc,conc,text,12.4 ± 0.8,12.40 ± 0.80,µg/L,µg/L,ok,False,True,True,U1,Table 2 unit dict,False,uncertainty 12.4±0.8 -> 12.40 ± 0.80

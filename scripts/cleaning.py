@@ -138,6 +138,38 @@ _RANGE_RE = re.compile(r'^([+\-−]?\d+(?:[.,]\d+)?(?:[eE][+\-]?\d+)?)\s*(?:–|
 _MONTHS = {'jan':1,'feb':2,'mar':3,'apr':4,'may':5,'jun':6,'jul':7,'aug':8,'sep':9,'oct':10,'nov':11,'dec':12}
 
 
+def safe_left_join(left_rows, right_rows, key_fn, *, right_prefix=''):
+    """Left-join with strict 1:1/N:1 guard: reject duplicate right keys to prevent row explosion."""
+    index = {}
+    for r in right_rows:
+        k = key_fn(r)
+        if k in index:
+            raise ValueError(f'Many-to-many join explosion rejected: duplicate right key {k!r}')
+        index[k] = r
+    merged = []
+    for l in left_rows:
+        row = dict(l)
+        r = index.get(key_fn(l))
+        if r is not None:
+            for col, val in r.items():
+                target = f'{right_prefix}{col}' if right_prefix and col in row else col
+                if target not in row:
+                    row[target] = val
+        merged.append(row)
+    return merged
+
+
+def _split_inline_unit(s, units_map):
+    if not units_map:
+        return s, None
+    for u in sorted((k for k in units_map if k.strip()), key=len, reverse=True):
+        if s.endswith(u) and len(s) > len(u):
+            prefix = s[:-len(u)]
+            if prefix[-1].isspace() or prefix[-1] in '0123456789\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079':
+                return prefix.strip(), u
+    return s, None
+
+
 def _norm_num_str(s, decimal='.'):
     t = s.strip().replace('−', '-')
     m = _SCI_RE.match(t)
@@ -180,7 +212,8 @@ def _parse_date(s):
 
 def measure(raw, *, marks=None, scale=1, offset=0, digits=None, rounding=ROUND_HALF_UP,
             low=None, high=None, stage='target', decimal='.', zero='ok', converted=None, fullwidth=False,
-            documented_zero_code=False, preserve_censored_bound=False, preserve_trailing_zeros=False, field_type=None):
+            documented_zero_code=False, preserve_censored_bound=False, preserve_trailing_zeros=False,
+            field_type=None, units_map=None, col_unit=None):
     """Explicit sentinels only. No guessed unit, grouping separator or imputation."""
     if stage not in ('raw', 'target', 'rounded') or decimal not in ('.', ','):
         raise ValueError('Unknown QC stage or decimal notation')
@@ -208,6 +241,18 @@ def measure(raw, *, marks=None, scale=1, offset=0, digits=None, rounding=ROUND_H
         if err:
             return dict(rec, flag='review', reason=err)
         return dict(rec, value=iso, flag='ok', valid=True, converted=(s != iso), reason=f'date {s} -> {iso}')
+    s_stripped, inline_u = _split_inline_unit(s, units_map)
+    if inline_u is not None:
+        cu = None if col_unit is None else str(col_unit).strip()
+        if cu and cu != inline_u:
+            return dict(rec, flag='review', reason=f'UNIT_CONFLICT: inline {inline_u!r} != column {cu!r}')
+        s = s_stripped
+        factor = units_map.get(inline_u)
+        if isinstance(factor, dict):
+            scale, offset = factor.get('scale'), factor.get('offset', 0)
+        else:
+            scale = factor
+        rec['inline_unit'] = inline_u
     if scale is None or offset is None:
         return dict(rec, flag='review', reason='unit mapping unresolved')
     a, b = Decimal(str(scale)), Decimal(str(offset))
