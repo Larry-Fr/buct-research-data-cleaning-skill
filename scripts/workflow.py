@@ -1,35 +1,35 @@
-"""Deterministic field decisions, record disposition and output views."""
+"""Deterministic single/multi-table workflow: cross-decimal safe consistent_superset, full cross_check, and SI guards."""
+from __future__ import annotations
 import hashlib
 import json
 import re
-import unicodedata
 from collections import Counter, defaultdict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from cleaning import ABSENT, cell, fingerprint, rows, select, _unique, _WIDTH, _SCI_RE, _UNCERT_RE, _RANGE_RE, _split_inline_unit
+from cleaning import ABSENT, Row, cell, fingerprint, normalize_key_value, rows, select, _unique, _WIDTH, _SCI_RE, _UNCERT_RE, _RANGE_RE, _THOUSANDS_RE, _norm_num_str
+from units_engine import split_inline_unit
+
+_METRIC = (
+    'source rule rule_id basis unit unit_column units target_unit digits rounding low high stage '
+    'marks missing_flags zero decimal scale offset fullwidth field_type documented_zero_code '
+    'preserve_censored_bound preserve_trailing_zeros preserve_as_reported_unit auto_units'
+)
+_NUMERIC = re.compile(r'[+\-\u2212]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+\-]?\d+)?')
 
 
 def read_spec(path):
-    return json.loads(Path(path).read_text(encoding='utf-8-sig'), parse_float=str,
-                      object_pairs_hook=_unique)
-
-
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'), parse_float=str, object_pairs_hook=_unique)
 def _only(obj, names, context):
     if not isinstance(obj, dict):
         raise ValueError(f'{context}: expected an object')
     unexpected = set(obj).difference(names.split())
     if unexpected:
         raise ValueError(f'{context}: unknown option {sorted(unexpected)}')
-
-
 def _names(items, label):
-    if (not isinstance(items, list) or any(not isinstance(v, str) or not v for v in items)
-            or len(set(items)) != len(items)):
+    if not isinstance(items, list) or any(not isinstance(v, str) or not v for v in items) or len(set(items)) != len(items):
         raise ValueError(f'{label}: expected distinct column names')
     return items
-
-
 def _local_file(root, name):
     path = (root / name).resolve()
     if Path(name).is_absolute() or not path.is_relative_to(root) or not path.is_file():
@@ -40,15 +40,16 @@ def _local_file(root, name):
 def _load(spec, root):
     data, paths, seen = [], {}, set()
     for src in spec['sources']:
-        _only(src, 'path table sep skip encoding join_excess decimal', 'source')
+        _only(src, 'path table sheet sep skip encoding join_excess decimal', 'source')
         p = _local_file(root, src['path'])
-        name = p.relative_to(root).as_posix()
-        ident = (name, src.get('table'))
-        if ident in seen:
-            raise ValueError(f'Duplicate input table: {ident}')
-        seen.add(ident)
+        name, tbl_key = p.relative_to(root).as_posix(), src.get('table') or src.get('sheet')
+        if (name, tbl_key) in seen:
+            raise ValueError(f'Duplicate input table: {(name, tbl_key)}')
+        seen.add((name, tbl_key))
         paths[name] = p
-        options = {k: v for k, v in src.items() if k not in ('path', 'decimal')}
+        options = {k: v for k, v in src.items() if k not in ('path', 'decimal', 'sheet')}
+        if 'sheet' in src and 'table' not in options:
+            options['table'] = src['sheet']
         loaded = list(rows(p, source=name, **options))
         if 'decimal' in src:
             if src['decimal'] not in ('.', ','):
@@ -66,25 +67,59 @@ def _load(spec, root):
     hashes = fingerprint(paths.values())
     return data, {k: hashes[str(p)] for k, p in paths.items()}
 
+def _row_completeness_key(r):
+    non_empty = sum(1 for v in r.values() if v is not None and v is not ABSENT and str(v).strip() != '')
+    digest = hashlib.sha256(json.dumps({k: (None if v is ABSENT else str(v)) for k, v in sorted(r.items())}, ensure_ascii=False).encode('utf-8')).hexdigest()
+    return (non_empty, digest)
 
-def _decisions(data, spec, keys):
-    """Unknown priorities, absent identity and top ties never authorize deletion."""
+def _norm_compare_val(val, dec_sep):
+    s = str(val).strip()
+    try:
+        d = Decimal(_norm_num_str(s, dec_sep or '.'))
+        if d.is_finite():
+            return ('num', d.normalize())
+    except InvalidOperation:
+        pass
+    return ('txt', s)
+
+def _try_consistent_superset(group, check_cols):
+    winner = max(group, key=_row_completeness_key)
+    merged = Row(dict(winner), winner.source, winner.number, winner.table)
+    if hasattr(winner, '_decimal'):
+        merged._decimal = winner._decimal
+    merged._col_meta = {}
+    for col in check_cols:
+        entries = [(r.get(col, ABSENT), getattr(r, '_decimal', None), r.ref) for r in group
+                   if r.get(col, ABSENT) not in (ABSENT, None) and str(r.get(col)).strip() != '']
+        if not entries:
+            continue
+        if len({_norm_compare_val(v, dec) for v, dec, _ in entries}) > 1:
+            return None
+        if merged.get(col, ABSENT) in (ABSENT, None, ''):
+            merged[col], merged._col_meta[col] = entries[0][0], (entries[0][1], entries[0][2])
+    return winner, merged
+
+
+def _decisions(data, spec, keys, check_cols):
     policy = spec.get('dedupe')
     norm = spec.get('normalize_key', {})
-    steps = {'strip': str.strip, 'casefold': str.casefold,
-             'nfkc': lambda s: unicodedata.normalize('NFKC', s)}
+    aliases = spec.get('key_aliases', {})
+    allowed_ops = {'strip', 'casefold', 'nfkc', 'collapse_spaces', 'strip_separators', 'alnum_only'}
     if not isinstance(norm, dict) or set(norm) - set(keys):
         raise ValueError('normalize_key must name key columns')
     for ops in norm.values():
-        if not isinstance(ops, list) or set(ops) - set(steps):
-            raise ValueError('Use a list of strip, casefold or nfkc')
+        if not isinstance(ops, list) or set(ops) - allowed_ops:
+            raise ValueError(f'normalize_key ops must be in {sorted(allowed_ops)}')
+    if not isinstance(aliases, dict):
+        raise ValueError('key_aliases must be a mapping')
     ranks = {}
     if policy is not None:
-        _only(policy, 'by priority rule tie_breaker', 'dedupe')
+        _only(policy, 'by priority rule tie_breaker policy', 'dedupe')
         if not keys or not policy.get('rule'):
             raise ValueError('dedupe needs key and rule')
-        if policy.get('tie_breaker') not in (None, 'most_complete'):
-            raise ValueError('tie_breaker must be most_complete')
+        mode = policy.get('policy') or policy.get('tie_breaker')
+        if mode not in (None, 'most_complete', 'consistent_superset', 'hold'):
+            raise ValueError('dedupe policy/tie_breaker must be most_complete, consistent_superset, or hold')
         if policy.get('by') or policy.get('priority'):
             if not policy.get('by') or 'priority' not in policy:
                 raise ValueError('dedupe needs by and priority together')
@@ -92,68 +127,64 @@ def _decisions(data, spec, keys):
             if not order:
                 raise ValueError('List highest priority first')
             ranks = {v: -i for i, v in enumerate(order)}
-        elif not policy.get('tie_breaker'):
-            raise ValueError('dedupe needs by/priority or tie_breaker')
+        elif not mode:
+            raise ValueError('dedupe needs by/priority or policy/tie_breaker')
 
-    grouped, decisions = defaultdict(list), {}
+    grouped, decisions, merged_rows = defaultdict(list), {}, {}
     for r in data:
-        match = []
-        for k in keys:
-            part = '' if r.get(k) is None else str(r[k])
-            for op in norm.get(k, []):
-                part = steps[op](part)
-            match.append(part)
+        match = [normalize_key_value(r.get(k), norm.get(k), aliases.get(k) if isinstance(aliases.get(k), dict) else aliases) for k in keys]
         if not keys:
             decisions[r.ref] = ('keep', r.ref, '', 'source identity')
         elif not all(v.strip() for v in match):
             decisions[r.ref] = ('review', r.ref, '', 'incomplete key')
         else:
             grouped[tuple(match)].append(r)
+
     resolved = unresolved = 0
     for key, group in grouped.items():
         if len(group) == 1:
-            r = group[0]
-            decisions[r.ref] = ('keep', r.ref, '', 'unique key')
+            decisions[group[0].ref] = ('keep', group[0].ref, '', 'unique key')
             continue
         rule = policy['rule'] if policy else ''
         reason = 'duplicate key without priority'
         if policy:
             by = policy.get('by')
-            tie_breaker = policy.get('tie_breaker')
-            if by and all(r.get(by) is not None and str(r[by]) in ranks for r in group):
+            mode = policy.get('policy') or policy.get('tie_breaker')
+            if mode == 'hold':
+                reason = 'UNRESOLVED_DUPLICATE_CONFLICT'
+            elif by and all(r.get(by) is not None and str(r[by]) in ranks for r in group):
                 kept, _, ties = select(group, lambda r: key, lambda r: ranks[str(r[by])])
                 if not ties:
                     winner = kept[0]
                     resolved += 1
                     for r in group:
-                        action = 'keep' if r is winner else 'deduplicate'
-                        why = f'{by}={r[by]}, winner {by}={winner[by]}'
-                        decisions[r.ref] = (action, winner.ref, rule, why)
+                        decisions[r.ref] = ('keep' if r is winner else 'deduplicate', winner.ref, rule, f'{by}={r[by]}, winner {by}={winner[by]}')
                     continue
                 reason = 'tied top priority'
             elif by:
                 reason = 'unknown priority'
-            if tie_breaker == 'most_complete':
-                def _comp_rank(r):
-                    non_empty = sum(1 for v in r.values() if v is not None and v is not ABSENT and str(v).strip() != '')
-                    digest = hashlib.sha256(json.dumps({k: (None if v is ABSENT else str(v)) for k, v in sorted(r.items())}, ensure_ascii=False).encode('utf-8')).hexdigest()
-                    return (non_empty, digest)
-                winner = max(group, key=_comp_rank)
+            if mode == 'consistent_superset':
+                sup = _try_consistent_superset(group, check_cols)
+                if sup is not None:
+                    winner, merged_row = sup
+                    merged_rows[winner.ref] = merged_row
+                    resolved += 1
+                    srcs = ','.join(r.ref for r in group if r is not winner)
+                    for r in group:
+                        decisions[r.ref] = ('keep' if r is winner else 'deduplicate', winner.ref, rule,
+                                            f'consistent_superset merged_from={srcs}' if r is winner else f'consistent_superset merged into {winner.ref}')
+                    continue
+                reason = 'UNRESOLVED_DUPLICATE_CONFLICT'
+            elif mode == 'most_complete':
+                winner = max(group, key=_row_completeness_key)
                 resolved += 1
                 for r in group:
-                    action = 'keep' if r is winner else 'deduplicate'
-                    decisions[r.ref] = (action, winner.ref, rule, f'most_complete, winner={winner.ref}')
+                    decisions[r.ref] = ('keep' if r is winner else 'deduplicate', winner.ref, rule, f'most_complete, winner={winner.ref}')
                 continue
         unresolved += 1
         for r in group:
             decisions[r.ref] = ('review', r.ref, rule, reason)
-    return decisions, resolved, unresolved
-
-
-_METRIC = ('source rule rule_id basis unit unit_column units target_unit digits rounding low high stage '
-           'marks missing_flags zero decimal scale offset fullwidth field_type documented_zero_code '
-           'preserve_censored_bound preserve_trailing_zeros')
-_NUMERIC = re.compile(r'[+\-−]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+\-]?\d+)?')
+    return decisions, resolved, unresolved, merged_rows
 
 
 def _options(field, cfg, columns):
@@ -169,120 +200,125 @@ def _options(field, cfg, columns):
     if 'basis' in cfg and (not isinstance(cfg['basis'], str) or not cfg['basis'].strip()):
         raise ValueError(f'{field}: basis must be non-empty when supplied')
     if 'unit_column' in cfg or 'units' in cfg:
-        has_uc = 'unit_column' in cfg
-        if ((has_uc and cfg.get('unit_column') not in columns) or not isinstance(cfg.get('units'), dict)
-                or not cfg.get('target_unit') or {'unit', 'scale', 'offset'} & cfg.keys()):
-            raise ValueError(f'{field}: use units with target_unit (and optional valid unit_column)')
-        for unit, v in cfg['units'].items():
-            if not unit.strip():
-                raise ValueError(f'{field}: unspecified unit')
-            if isinstance(v, dict):
-                _only(v, 'scale offset', unit)
-                if 'scale' not in v:
-                    raise ValueError(f'{field}: scale required for {unit}')
-    elif cfg.get('unit') != cfg.get('target_unit') and 'unit' in cfg and 'scale' not in cfg:
-        raise ValueError(f'{field}: explicit scale required for a unit change')
+        if 'unit_column' in cfg and cfg.get('unit_column') not in columns:
+            raise ValueError(f'{field}: unknown unit_column {cfg.get("unit_column")!r}')
+        if not cfg.get('target_unit') or {'unit', 'scale', 'offset'} & cfg.keys():
+            raise ValueError(f'{field}: use units/unit_column with target_unit')
+        if 'units' in cfg:
+            if not isinstance(cfg.get('units'), dict):
+                raise ValueError(f'{field}: units must be a dict')
+            for unit, v in cfg['units'].items():
+                if not unit.strip():
+                    raise ValueError(f'{field}: unspecified unit')
+                if isinstance(v, dict):
+                    _only(v, 'scale offset', unit)
+                    if 'scale' not in v:
+                        raise ValueError(f'{field}: scale required for {unit}')
+        elif not cfg.get('auto_units'):
+            raise ValueError(f'{field}: specify units dict or auto_units=true')
+    elif cfg.get('unit') != cfg.get('target_unit') and 'unit' in cfg and 'scale' not in cfg and not cfg.get('auto_units'):
+        raise ValueError(f'{field}: explicit scale or auto_units=true required for unit change')
     if not isinstance(cfg.get('marks', {}), dict):
         raise ValueError(f'{field}: marks must map tokens to flags')
     if 'low' in cfg and 'high' in cfg and Decimal(str(cfg['low'])) > Decimal(str(cfg['high'])):
         raise ValueError(f'{field}: reversed QC bounds')
     _names(cfg.get('missing_flags', []), 'missing_flags')
     return {k: v for k, v in cfg.items()
-            if k not in ('source','unit_column','units','missing_flags','rule','rule_id','basis')}
+            if k not in ('source', 'unit_column', 'units', 'missing_flags', 'rule', 'rule_id', 'basis', 'preserve_as_reported_unit')}
 
 
 def _observe(r, key, name, cfg, options):
     params = options.copy()
-    if 'decimal' not in cfg and getattr(r, '_decimal', None):
-        params['decimal'] = r._decimal
     src = cfg.get('source', name)
-    if 'units' in cfg:
-        params['units_map'] = cfg['units']
+    col_meta = getattr(r, '_col_meta', {}).get(src)
+    if 'decimal' not in cfg:
+        eff_dec = col_meta[0] if col_meta is not None else getattr(r, '_decimal', None)
+        if eff_dec:
+            params['decimal'] = eff_dec
+    auto_u = bool(cfg.get('auto_units', False))
+    if 'units' in cfg or 'unit_column' in cfg or auto_u:
+        if 'units' in cfg:
+            params['units_map'] = cfg['units']
         if 'unit_column' in cfg:
             unit = r.get(cfg['unit_column'])
-            factor = cfg['units'].get(str(unit).strip()) if unit is not None else None
-            params['unit'] = unit
-            params['col_unit'] = unit
-            if isinstance(factor, dict):
-                params.update(factor)
-            else:
-                params['scale'] = factor
+            params['unit'] = params['col_unit'] = unit
+            if not unit or not str(unit).strip():
+                params['scale'] = None
+        elif 'unit' in cfg:
+            params['default_unit'] = cfg['unit']
         else:
             params['scale'] = None
+
     raw = r.get(src, ABSENT)
-    event = cell(r, key, src, column=name,
-                 rule=cfg.get('rule_id', cfg.get('rule')),
-                 **params)
-    if event.get('inline_unit') and not event.get('unit'):
-        event['unit'] = event['inline_unit']
-    # Decimal accepts separators like 1_2. No implicit cleaning of damaged numbers.
+    event = cell(r, key, src, column=name, rule=cfg.get('rule_id', cfg.get('rule')), **params)
+    if col_meta is not None:
+        event['reason'] = f"{event['reason']} [merged_from {col_meta[1]}]"
     if event['valid'] and cfg.get('field_type') != 'date':
         text = str(raw).strip()
         if cfg.get('fullwidth'):
             text = text.translate(_WIDTH)
-        text, _ = _split_inline_unit(text, cfg.get('units'))
+        text, _ = split_inline_unit(text, cfg.get('units'), auto_si=auto_u)
         dec_sep = params.get('decimal', '.')
-        is_special = bool(_SCI_RE.match(text) or _UNCERT_RE.match(text) or _RANGE_RE.match(text))
+        is_special = bool(_SCI_RE.match(text) or _UNCERT_RE.match(text) or _RANGE_RE.match(text) or (dec_sep == '.' and _THOUSANDS_RE.fullmatch(text)))
         if (not is_special and not _NUMERIC.fullmatch(text)) or '_' in text or (dec_sep == ',' and '.' in text):
-            event.update(valid=False, value='', flag='review', converted=False,
-                         reason='unexpected number notation')
+            event.update(valid=False, value='', flag='review', converted=False, reason='unexpected number notation')
         elif event.get('unit') is not None and params.get('target_unit') is not None:
             event['converted'] |= str(event['unit']).strip() != params['target_unit']
     return event
 
 
-def execute(spec, root):
-    """Return a single set of rows, row decisions, observations and field summaries."""
-    _only(spec, 'input sources evidence key keep fields dedupe normalize_key layout output_contract', 'spec')
-    root = Path(root).resolve()
-    keys = _names(spec.get('key', []), 'key')
-    keep = _names(spec.get('keep', keys), 'keep')
-    fields = spec['fields']
+def _execute_table(tbl_spec, root, table_name='main'):
+    keys = _names(tbl_spec.get('key', []), 'key')
+    keep = _names(tbl_spec.get('keep') or keys, 'keep')
+    fields = tbl_spec['fields']
     if not isinstance(fields, dict) or not fields:
-        raise ValueError('Fill fields with the measurement rules from the work order')
-    layout = spec.get('layout', 'wide')
+        raise ValueError(f'{table_name}: fill fields with measurement rules')
+    layout = tbl_spec.get('layout', 'wide')
     if layout not in ('wide', 'long'):
         raise ValueError('layout must be wide or long')
-    generated = (['field','value','flag','unit'] if layout == 'long' else
-                 [c for name, cfg in fields.items() for c in ((name, name + '_flag', name + '_bound') if cfg.get('preserve_censored_bound') else (name, name + '_flag'))])
+    generated = (['field', 'value', 'flag', 'unit'] if layout == 'long' else
+                 [c for name, cfg in fields.items()
+                  for c in ([name, name + '_flag']
+                            + ([name + '_bound'] if cfg.get('preserve_censored_bound') else [])
+                            + ([name + '_as_reported_unit'] if cfg.get('preserve_as_reported_unit') else []))])
     _names(keep + generated, 'keep and output')
-    data, inputs = _load(spec, root)
+    data, inputs = _load(tbl_spec, root)
     columns = set().union(*(r.keys() for r in data))
     needed = set(keys + keep)
-    if spec.get('dedupe') and spec['dedupe'].get('by'):
-        needed.add(spec['dedupe']['by'])
+    if tbl_spec.get('dedupe') and tbl_spec['dedupe'].get('by'):
+        needed.add(tbl_spec['dedupe']['by'])
     if needed - columns:
-        raise ValueError(f'Unknown source columns: {sorted(needed - columns)}')
+        raise ValueError(f'{table_name}: unknown source columns {sorted(needed - columns)}')
+
     options = {name: _options(name, cfg, columns) for name, cfg in fields.items()}
-    decisions, resolved, unresolved = _decisions(data, spec, keys)
+    check_cols = {cfg.get('source', n) for n, cfg in fields.items()} | (set(keep) - set(keys))
+    decisions, resolved, unresolved, merged_rows = _decisions(data, tbl_spec, keys, check_cols)
     clean, log, mapping, output_rows = [], [], [], {}
-    summaries = {k: dict(total=0, non_numeric=0, converted=0, changed=0,
-                         out_of_range=0, missing=0, flags=Counter(),
-                         target_unit=v.get('target_unit'),
-                         rule_id=v.get('rule_id', v.get('rule')),
-                         basis=v.get('basis'))
-                 for k, v in fields.items()}
+    summaries = {k: dict(total=0, non_numeric=0, converted=0, changed=0, out_of_range=0, missing=0,
+                         flags=Counter(), target_unit=v.get('target_unit'),
+                         rule_id=v.get('rule_id', v.get('rule')), basis=v.get('basis')) for k, v in fields.items()}
     for r in data:
         action, winner, rule, reason = decisions[r.ref]
         key = {k: r.get(k) for k in keys} if keys else {'ref': r.ref}
-        identity = dict(row_ref=r.ref, source_file=r.source, source_table=r.table,
-                        source_row=r.number, key=key)
-        mapping.append(dict(identity, action=action, winner_ref=winner,
-                            rule_id=rule, reason=reason))
+        identity = dict(table_name=table_name, row_ref=r.ref, source_file=r.source, source_table=r.table, source_row=r.number, key=key)
+        mapping.append(dict(identity, action=action, winner_ref=winner, rule_id=rule, reason=reason))
         if action == 'deduplicate':
             continue
-        base = {k: r.get(k) for k in keep}
+        eff_row = merged_rows.get(r.ref, r)
+        base = {k: eff_row.get(k) for k in keep}
         start = len(clean) + 1
         for name, cfg in fields.items():
-            e = _observe(r, key, name, cfg, options[name])
+            e = _observe(eff_row, key, name, cfg, options[name])
             value, flag = e['value'], e['flag']
             if layout == 'long':
                 clean.append(dict(base, field=name, value=value, flag=flag, unit=e['target_unit']))
                 pos = len(clean)
             else:
-                base[name], base[name+'_flag'] = value, flag
+                base[name], base[name + '_flag'] = value, flag
                 if cfg.get('preserve_censored_bound'):
-                    base[name+'_bound'] = e.get('bound', '')
+                    base[name + '_bound'] = e.get('bound', '')
+                if cfg.get('preserve_as_reported_unit'):
+                    base[name + '_as_reported_unit'] = e.get('unit') or ''
                 pos = start
             before = '' if e['raw'] is None else str(e['raw'])
             changed = before != value or e['converted']
@@ -291,19 +327,18 @@ def execute(spec, root):
                             source_unit=e['unit'], target_unit=e['target_unit'],
                             flag=flag, converted=e['converted'], changed=changed,
                             valid=e['valid'], rule_id=e['rule'], basis=cfg.get('basis'),
-                            missing=not e['valid'] and flag in cfg.get('missing_flags', []),
-                            reason=e['reason']))
+                            missing=not e['valid'] and flag in cfg.get('missing_flags', []), reason=e['reason']))
             m = summaries[name]
             m['total'] += 1
             m['non_numeric'] += int(not e['valid'])
             m['converted'] += int(e['converted'])
             m['changed'] += int(changed)
-            m['out_of_range'] += int(flag in ('low','high') and e['valid'])
+            m['out_of_range'] += int(flag in ('low', 'high') and e['valid'])
             m['missing'] += int(log[-1]['missing'])
             m['flags'][flag] += 1
         if layout == 'wide':
             clean.append(base)
-        output_rows[r.ref] = list(range(start, len(clean)+1))
+        output_rows[r.ref] = list(range(start, len(clean) + 1))
     for entry in mapping:
         entry['output_rows'] = output_rows[entry['winner_ref']]
     for name, m in summaries.items():
@@ -312,73 +347,51 @@ def execute(spec, root):
             m['missing_rate'] = m['missing'] / m['total']
         else:
             del m['missing']
-    warnings = [dict(row_ref=e['row_ref'], column=e['column'], flag=e['flag'], reason=e['reason'])
-                for e in log if e['flag'] == 'review' or 'AMBIGUOUS_DATE' in e['reason']]
-    report = dict(input_rows=len(data), retained_rows=len(output_rows),
-                  output_rows=len(clean), removed_rows=len(data)-len(output_rows),
-                  resolved_groups=resolved, unresolved_groups=unresolved,
-                  review_rows=sum(m['action']=='review' for m in mapping),
-                  review_cells=sum(e['flag']=='review' for e in log),
-                  observed_cells=len(log), changed_cells=sum(e['changed'] for e in log),
-                  conversions=sum(e['converted'] for e in log),
+        m['flags'] = dict(m['flags'])
+    warnings = [dict(table_name=table_name, row_ref=e['row_ref'], column=e['column'], flag=e['flag'], reason=e['reason'])
+                for e in log if e['flag'] == 'review' or 'AMBIGUOUS_DATE' in e['reason'] or 'UNIT_CONFLICT' in e['reason']]
+    report = dict(table_name=table_name, input_rows=len(data), retained_rows=len(output_rows), output_rows=len(clean),
+                  removed_rows=len(data) - len(output_rows), resolved_groups=resolved, unresolved_groups=unresolved,
+                  review_rows=sum(m['action'] == 'review' for m in mapping), review_cells=sum(e['flag'] == 'review' for e in log),
+                  observed_cells=len(log), changed_cells=sum(e['changed'] for e in log), conversions=sum(e['converted'] for e in log),
                   warnings=warnings, fields=summaries, inputs=inputs)
-    return dict(cleaned_table=clean, change_log=log, record_map=mapping, quality_report=report)
+    return dict(cleaned_table=clean, change_log=log, record_map=mapping, quality_report=report, layout=layout, field_count=len(fields))
 
 
-def cross_check(products, field_count, layout):
-    """Match each event to one source and one output coordinate, without inferring intent."""
-    clean, log, mapping, report = (products[k] for k in
-        ('cleaned_table', 'change_log', 'record_map', 'quality_report'))
-    rows_by_ref = {r['row_ref']:r for r in mapping}
-    fields = report['fields']
-    retained = sum(r['action'] != 'deduplicate' for r in mapping)
-    stride = field_count if layout == 'long' else 1
-    if (len(rows_by_ref) != len(mapping) or len(fields) != field_count
-            or len(clean) != retained * stride or len(log) != retained * field_count):
-        return ['inconsistent source, row or field count']
-    cursor = 1
-    for r in mapping:
-        winner = rows_by_ref.get(r['winner_ref'])
-        if r['action'] == 'deduplicate':
-            if not winner or winner['action'] != 'keep' or winner['output_rows'] != r['output_rows']:
-                return ['invalid deduplication target']
-        else:
-            if (r['action'] not in ('keep','review') or winner is not r
-                    or r['output_rows'] != list(range(cursor, cursor + stride))):
-                return ['invalid retained row mapping']
-            cursor += stride
-    seen, stats, flags = set(), defaultdict(Counter), defaultdict(Counter)
-    positions = {k:i if layout == 'long' else 0 for i,k in enumerate(fields)}
-    for e in log:
-        ref, name, pos = e['row_ref'], e['column'], e['output_row']
-        r = rows_by_ref.get(ref)
-        if (not r or r['action'] == 'deduplicate' or name not in positions
-                or (ref,name) in seen or pos != r['output_rows'][positions[name]]
-                or any(e[k] != r[k] for k in ('key','source_file','source_table','source_row'))):
-            return ['event source or output coordinate mismatch']
-        seen.add((ref,name))
-        out = clean[pos-1]
-        values = (dict(field=name, value=e['cleaned_value'], flag=e['flag'], unit=e['target_unit'])
-                  if layout == 'long' else {name:e['cleaned_value'], name+'_flag':e['flag']})
-        if (any(out.get(k, ABSENT) != v for k,v in values.items())
-                or any(out[k] != v for k,v in e['key'].items() if k in out and k not in values)
-                or e['rule_id'] != fields[name]['rule_id'] or e['basis'] != fields[name]['basis']):
-            return ['output value, sample or field rule mismatch']
-        f = stats[name]
-        f['total'] += 1
-        f['non_numeric'] += not e['valid']
-        f['out_of_range'] += e['valid'] and e['flag'] in ('low','high')
-        for k in ('missing','converted','changed'):
-            f[k] += e[k]
-        flags[name][e['flag']] += 1
-    for name,m in fields.items():
-        if (dict(flags[name]) != dict(m['flags']) or
-                any(v != m.get(k) for k,v in stats[name].items() if k!='missing' or k in m)):
-            return ['field counts disagree with events']
-    counts = dict(input_rows=len(mapping), retained_rows=retained, removed_rows=len(mapping)-retained,
-                  output_rows=len(clean), observed_cells=len(log),
-                  review_rows=sum(r['action']=='review' for r in mapping),
-                  review_cells=sum(f['review'] for f in flags.values()),
-                  conversions=sum(f['converted'] for f in stats.values()),
-                  changed_cells=sum(f['changed'] for f in stats.values()))
-    return [k+' disagrees with events' for k,v in counts.items() if report.get(k) != v]
+def execute(spec, root):
+    root = Path(root).resolve()
+    if 'tables' in spec:
+        _only(spec, 'input evidence tables output_contract', 'spec')
+        tbl_list = spec['tables']
+        if not isinstance(tbl_list, list) or not tbl_list:
+            raise ValueError('tables must be a non-empty list')
+        all_tables, all_log, all_map, all_inputs, all_warnings, tbl_reports = {}, [], [], {}, [], {}
+        for idx, tbl in enumerate(tbl_list):
+            _only(tbl, 'name sources evidence key keep fields dedupe normalize_key key_aliases layout', f'tables[{idx}]')
+            tname = tbl.get('name') or f'table_{idx + 1}'
+            if tname in all_tables:
+                raise ValueError(f'Duplicate table name: {tname}')
+            res = _execute_table(tbl, root, table_name=tname)
+            all_tables[tname] = res
+            all_log.extend(res['change_log'])
+            all_map.extend(res['record_map'])
+            all_inputs.update(res['quality_report']['inputs'])
+            all_warnings.extend(res['quality_report']['warnings'])
+            tbl_reports[tname] = res['quality_report']
+        for name in spec.get('evidence', []):
+            p = _local_file(root, name)
+            all_inputs[p.relative_to(root).as_posix()] = fingerprint([p])[str(p)]
+        global_report = dict(
+            multi_table=True, table_count=len(all_tables),
+            **{k: sum(r[k] for r in tbl_reports.values()) for k in (
+                'input_rows', 'retained_rows', 'output_rows', 'removed_rows',
+                'resolved_groups', 'unresolved_groups', 'review_rows', 'review_cells')},
+            observed_cells=len(all_log), changed_cells=sum(e['changed'] for e in all_log),
+            conversions=sum(e['converted'] for e in all_log), warnings=all_warnings, tables=tbl_reports, inputs=all_inputs,
+        )
+        return dict(multi_table=True, tables=all_tables, cleaned_table=next(iter(all_tables.values()))['cleaned_table'],
+                    change_log=all_log, record_map=all_map, quality_report=global_report)
+    _only(spec, 'input sources evidence key keep fields dedupe normalize_key key_aliases layout output_contract', 'spec')
+    res = _execute_table(spec, root, table_name='main')
+    return dict(multi_table=False, tables={'main': res}, cleaned_table=res['cleaned_table'],
+                change_log=res['change_log'], record_map=res['record_map'], quality_report=res['quality_report'])
